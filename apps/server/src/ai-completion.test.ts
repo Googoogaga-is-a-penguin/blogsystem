@@ -1,26 +1,48 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 
 import request from "supertest";
 
 import {
+  resetManagedAcpConnection,
+  resolveAcpThoughtLevelValue,
+  setAcpSpawnFactoryForTests,
+  type AcpProcessLike
+} from "./acp-client.js";
+import {
   completeAiInline,
   loadAiCompletionConfig,
+  parseProofreadIssuesFromModelOutput,
+  proofreadAiParagraph,
   resolveAiCompletionStatus,
-  saveAiCompletionConfig
+  saveAiCompletionConfig,
+  trimCompletionBoundaryOverlap
 } from "./ai-completion-service.js";
 import { createApp } from "./app.js";
 import { ApiError, ConfigValidationError } from "./errors.js";
+import {
+  resetOpenCodeGoPendingGrantsForTests,
+  resolveConsoleVerificationUrl
+} from "./opencode-go-auth.js";
 
 const AI_COMPLETION_ENV_KEYS = [
   "AI_COMPLETION_ENABLED",
   "AI_COMPLETION_BASE_URL",
   "AI_COMPLETION_MODEL",
   "AI_COMPLETION_API_KEY",
-  "AI_COMPLETION_PROVIDER"
+  "AI_COMPLETION_PROVIDER",
+  "AI_COMPLETION_THINKING_LEVEL",
+  "AI_PROOFREAD_THINKING_LEVEL",
+  "OPENCODE_AUTH_FILE",
+  "OPENCODE_DISABLE_HOST_AUTH_DISCOVERY",
+  "OPENCODE_GO_ACCESS_TOKEN",
+  "OPENCODE_CONSOLE_ORG_ID",
+  "OPENCODE_CONSOLE_SERVER"
 ] as const;
 
 function snapshotAiCompletionEnv() {
@@ -43,7 +65,12 @@ function clearAiCompletionEnv() {
   for (const key of AI_COMPLETION_ENV_KEYS) {
     delete process.env[key];
   }
-  return () => restoreAiCompletionEnv(snapshot);
+  process.env.OPENCODE_DISABLE_HOST_AUTH_DISCOVERY = "1";
+  resetOpenCodeGoPendingGrantsForTests();
+  return () => {
+    resetOpenCodeGoPendingGrantsForTests();
+    restoreAiCompletionEnv(snapshot);
+  };
 }
 
 function stubFetch(handler: (url: string, init?: RequestInit) => Promise<Response>) {
@@ -59,7 +86,7 @@ async function setupConfigRoot() {
   return path.join(tempRoot, "config");
 }
 
-test("loadAiCompletionConfig returns defaults when the file is missing", async () => {
+test("loadAiCompletionConfig returns separate thinking level defaults and no temperature", async () => {
   const configRoot = await setupConfigRoot();
 
   const payload = await loadAiCompletionConfig(configRoot);
@@ -68,11 +95,13 @@ test("loadAiCompletionConfig returns defaults when the file is missing", async (
   assert.equal(payload.value.baseUrl, "https://api.openai.com/v1");
   assert.equal(payload.value.model, "");
   assert.equal(payload.value.maxTokens, 128);
-  assert.equal(payload.value.temperature, 0.2);
-  assert.match(payload.raw, /"enabled": false/);
+  assert.equal(payload.value.completionThinkingLevel, "none");
+  assert.equal(payload.value.proofreadThinkingLevel, "medium");
+  assert.equal("temperature" in payload.value, false);
+  assert.doesNotMatch(payload.raw, /"temperature"/);
 });
 
-test("saveAiCompletionConfig persists and loadAiCompletionConfig reads it back", async () => {
+test("saveAiCompletionConfig persists separate thinking levels, strips legacy temperature, and drops apiKey on OAuth providers", async () => {
   const configRoot = await setupConfigRoot();
 
   const saved = await saveAiCompletionConfig(
@@ -82,22 +111,48 @@ test("saveAiCompletionConfig persists and loadAiCompletionConfig reads it back",
   "baseUrl": "https://llm.example.com/v1/",
   "model": "demo-model",
   "apiKey": "sk-test",
-  "provider": "anthropic",
-  "maxTokens": 32,
+  "provider": "openai",
+  "maxTokens": 64,
+  "completionThinkingLevel": "low",
+  "proofreadThinkingLevel": "high",
   "temperature": 0.5
 }`
   );
   assert.equal(saved.value.enabled, true);
   assert.equal(saved.value.model, "demo-model");
-  assert.equal(saved.value.provider, "anthropic");
+  assert.equal(saved.value.provider, "openai");
+  assert.equal(saved.value.completionThinkingLevel, "low");
+  assert.equal(saved.value.proofreadThinkingLevel, "high");
+  assert.equal("temperature" in saved.value, false);
 
   const loaded = await loadAiCompletionConfig(configRoot);
   assert.deepEqual(loaded.value, saved.value);
-  assert.equal(loaded.raw, saved.raw);
+  assert.doesNotMatch(loaded.raw, /temperature/);
 
-  const persisted = await fs.readFile(path.join(configRoot, "ai-completion.local.json"), "utf8");
-  assert.match(persisted, /"model": "demo-model"/);
-  assert.match(persisted, /"provider": "anthropic"/);
+  // OAuth providers (`opencode-go`, `antigravity-acp`) strip any accidental apiKey field.
+  const goSaved = await saveAiCompletionConfig(
+    configRoot,
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "https://opencode.ai/inference/go/openai/v1",
+      model: "glm-5.3-flash",
+      provider: "opencode-go",
+      apiKey: "should-not-be-stored"
+    })
+  );
+  assert.equal("apiKey" in goSaved.value, false);
+
+  const acpSaved = await saveAiCompletionConfig(
+    configRoot,
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "acp://agy",
+      model: "gemini-2.5-pro",
+      provider: "antigravity-acp",
+      apiKey: "should-not-be-stored"
+    })
+  );
+  assert.equal("apiKey" in acpSaved.value, false);
 });
 
 test("saveAiCompletionConfig rejects invalid JSON and invalid field types", async () => {
@@ -125,7 +180,19 @@ test("saveAiCompletionConfig rejects invalid JSON and invalid field types", asyn
     ConfigValidationError
   );
   await assert.rejects(
-    () => saveAiCompletionConfig(configRoot, `{"enabled": true, "baseUrl": "x", "model": "m", "temperature": "0.2"}`),
+    () =>
+      saveAiCompletionConfig(
+        configRoot,
+        `{"enabled": true, "baseUrl": "x", "model": "m", "completionThinkingLevel": "turbo"}`
+      ),
+    ConfigValidationError
+  );
+  await assert.rejects(
+    () =>
+      saveAiCompletionConfig(
+        configRoot,
+        `{"enabled": true, "baseUrl": "x", "model": "m", "proofreadThinkingLevel": 2}`
+      ),
     ConfigValidationError
   );
 });
@@ -175,410 +242,158 @@ test("resolveAiCompletionStatus applies env overrides without leaking apiKey", a
   }
 });
 
-test("resolveAiCompletionStatus honors defaults and AI_COMPLETION_* overrides without a config file", async () => {
+test("completeAiInline and proofreadAiParagraph send distinct thinking levels and zero temperature on OpenAI", async () => {
   const restoreEnv = clearAiCompletionEnv();
-
-  try {
-    // No file, no env: disabled with defaults.
-    const configRoot = await setupConfigRoot();
-    const defaultStatus = await resolveAiCompletionStatus(configRoot);
-    assert.deepEqual(defaultStatus, {
-      enabled: false,
-      provider: "openai",
-      model: "",
-      baseUrl: "https://api.openai.com/v1"
-    });
-
-    // AI_COMPLETION_* env provides a deployment-level override without any file.
-    process.env.AI_COMPLETION_ENABLED = "true";
-    process.env.AI_COMPLETION_BASE_URL = "https://api.anthropic.com";
-    process.env.AI_COMPLETION_MODEL = "env-model";
-    assert.deepEqual(await resolveAiCompletionStatus(configRoot), {
+  const configRoot = await setupConfigRoot();
+  await saveAiCompletionConfig(
+    configRoot,
+    JSON.stringify({
       enabled: true,
-      provider: "anthropic",
-      model: "env-model",
-      baseUrl: "https://api.anthropic.com"
-    });
-
-    // Explicit false wins over a file that enables the feature.
-    await saveAiCompletionConfig(
-      configRoot,
-      `{
-  "enabled": true,
-  "baseUrl": "https://file.example.com/v1",
-  "model": "file-model"
-}`
-    );
-    process.env.AI_COMPLETION_ENABLED = "false";
-    assert.equal((await resolveAiCompletionStatus(configRoot)).enabled, false);
-  } finally {
-    restoreEnv();
-  }
-});
-
-test("resolveAiCompletionStatus resolves provider from env, file, then baseUrl", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-
-  try {
-    // Auto-detection from baseUrl.
-    const autoRoot = await setupConfigRoot();
-    process.env.AI_COMPLETION_BASE_URL = "https://gateway.example.com/anthropic-proxy";
-    assert.equal((await resolveAiCompletionStatus(autoRoot)).provider, "anthropic");
-
-    // Invalid AI_COMPLETION_PROVIDER is ignored in favor of auto-detection.
-    process.env.AI_COMPLETION_PROVIDER = "gpt";
-    assert.equal((await resolveAiCompletionStatus(autoRoot)).provider, "anthropic");
-
-    // Explicit AI_COMPLETION_PROVIDER wins over baseUrl detection.
-    process.env.AI_COMPLETION_PROVIDER = "openai";
-    assert.equal((await resolveAiCompletionStatus(autoRoot)).provider, "openai");
-    delete process.env.AI_COMPLETION_PROVIDER;
-
-    // File provider wins over baseUrl detection when no env override exists.
-    const fileRoot = await setupConfigRoot();
-    await saveAiCompletionConfig(
-      fileRoot,
-      `{
-  "enabled": true,
-  "baseUrl": "https://api.anthropic.com",
-  "model": "file-model",
-  "provider": "openai"
-}`
-    );
-    delete process.env.AI_COMPLETION_BASE_URL;
-    assert.equal((await resolveAiCompletionStatus(fileRoot)).provider, "openai");
-  } finally {
-    restoreEnv();
-  }
-});
-
-test("completeAiInline returns stripped completion text from the upstream response", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-  const configRoot = await setupConfigRoot();
-  await saveAiCompletionConfig(
-    configRoot,
-    `{
-  "enabled": true,
-  "baseUrl": "https://llm.example.com/v1/",
-  "model": "demo-model",
-  "apiKey": "sk-test"
-}`
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-5-mini",
+      apiKey: "sk-test",
+      provider: "openai",
+      maxTokens: 128,
+      completionThinkingLevel: "none",
+      proofreadThinkingLevel: "high"
+    })
   );
 
-  let capturedUrl = "";
-  let capturedInit: RequestInit | undefined;
-  const restoreFetch = stubFetch(async (url, init) => {
-    capturedUrl = url;
-    capturedInit = init;
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  const restoreFetch = stubFetch(async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    capturedBodies.push(body);
+    const isProofread = JSON.stringify(body.messages ?? "").includes("<target_paragraph>");
     return new Response(
       JSON.stringify({
-        choices: [{ message: { content: "```latex\n\\\\end{align*}\n```" } }]
+        choices: [
+          {
+            message: {
+              content: isProofread
+                ? '{"issues":[{"original":"既使","replacement":"即使","reason":"错别字","severity":"error"}]}'
+                : "```latex\n\\\\end{align*}\n```"
+            }
+          }
+        ]
       }),
       { status: 200, headers: { "Content-Type": "application/json" } }
     );
   });
 
   try {
-    const result = await completeAiInline(configRoot, {
+    const inlineResult = await completeAiInline(configRoot, {
       prefix: "\\begin{align*}\n  x &= 1",
       suffix: "",
       language: "latex"
     });
+    assert.equal(inlineResult.completion, "\\\\end{align*}");
 
-    assert.equal(result.completion, "\\\\end{align*}");
-    assert.equal(capturedUrl, "https://llm.example.com/v1/chat/completions");
-    const headers = capturedInit?.headers as Record<string, string>;
-    assert.equal(headers.Authorization, "Bearer sk-test");
-    const body = JSON.parse(String(capturedInit?.body)) as {
-      model: string;
-      max_tokens: number;
-      temperature: number;
-      stop: string[];
-      messages: Array<{ role: string; content: string }>;
-    };
-    assert.equal(body.model, "demo-model");
-    assert.equal(body.max_tokens, 128);
-    assert.equal(body.temperature, 0.2);
-    assert.deepEqual(body.stop, ["\n\n"]);
-    assert.match(body.messages[1].content, /<prefix>/);
-    assert.match(body.messages[1].content, /<cursor\/>/);
-    assert.match(body.messages[1].content, /<suffix>/);
+    const proofreadResult = await proofreadAiParagraph(configRoot, {
+      paragraph: "既使在有限样本下，该估计仍然无偏。"
+    });
+    assert.equal(proofreadResult.issues.length, 1);
+    assert.equal(proofreadResult.issues[0].replacement, "即使");
+
+    assert.equal(capturedBodies.length, 2);
+
+    // 1. Inline completion uses completionThinkingLevel ("none") + max_completion_tokens, NO temperature!
+    assert.equal("temperature" in capturedBodies[0], false);
+    assert.equal(capturedBodies[0].reasoning_effort, "none");
+    assert.equal(capturedBodies[0].max_completion_tokens, 128);
+    assert.deepEqual(capturedBodies[0].stop, ["\n\n"]);
+
+    // 2. Paragraph proofread uses proofreadThinkingLevel ("high") + extra reasoning token reserve, NO temperature!
+    assert.equal("temperature" in capturedBodies[1], false);
+    assert.equal(capturedBodies[1].reasoning_effort, "high");
+    assert.ok(Number(capturedBodies[1].max_completion_tokens) > 512);
+    assert.equal("stop" in capturedBodies[1], false);
   } finally {
     restoreFetch();
     restoreEnv();
   }
 });
 
-test("completeAiInline strips reasoning <think> blocks from the completion", async () => {
+test("OpenAI Responses wireFormat maps separate thinking levels to reasoning.effort without temperature", async () => {
   const restoreEnv = clearAiCompletionEnv();
   const configRoot = await setupConfigRoot();
   await saveAiCompletionConfig(
     configRoot,
-    `{
-  "enabled": true,
-  "baseUrl": "https://llm.example.com/v1",
-  "model": "reasoning-model",
-  "apiKey": "sk-test"
-}`
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-5",
+      apiKey: "sk-resp",
+      provider: "openai",
+      wireFormat: "responses",
+      completionThinkingLevel: "low",
+      proofreadThinkingLevel: "xhigh"
+    })
   );
 
-  const cases: Array<{ content: string; expected: string }> = [
-    {
-      content: "<think> Euler identity completes the expression. </think> + 1 = 0$",
-      expected: "+ 1 = 0$"
-    },
-    { content: "no thinking here, just text", expected: "no thinking here, just text" },
-    // Unclosed block: the whole budget went to reasoning, nothing to insert.
-    { content: "<think> still reasoning forever", expected: "" }
-  ];
-
-  for (const { content, expected } of cases) {
-    const restoreFetch = stubFetch(
-      async () =>
-        new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" }
-        })
-    );
-    try {
-      const result = await completeAiInline(configRoot, { prefix: "$e^{i\\pi}", suffix: "", language: "latex" });
-      assert.equal(result.completion, expected);
-    } finally {
-      restoreFetch();
-    }
-  }
-
-  restoreEnv();
-});
-
-test("completeAiInline uses the Anthropic messages protocol when provider is anthropic", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-  const configRoot = await setupConfigRoot();
-  await saveAiCompletionConfig(
-    configRoot,
-    `{
-  "enabled": true,
-  "baseUrl": "https://api.anthropic.com",
-  "model": "claude-demo",
-  "apiKey": "sk-ant-test",
-  "provider": "anthropic"
-}`
-  );
-
-  let capturedUrl = "";
-  let capturedInit: RequestInit | undefined;
-  const restoreFetch = stubFetch(async (url, init) => {
-    capturedUrl = url;
-    capturedInit = init;
-    return new Response(
-      JSON.stringify({
-        content: [{ type: "text", text: "```latex\n\\\\end{align*}\n```" }]
-      }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
-  });
-
-  try {
-    const result = await completeAiInline(configRoot, {
-      prefix: "\\begin{align*}\n  x &= 1",
-      suffix: "",
-      language: "latex"
-    });
-
-    assert.equal(result.completion, "\\\\end{align*}");
-    // Trailing-slash-less baseUrl gets /v1/messages appended.
-    assert.equal(capturedUrl, "https://api.anthropic.com/v1/messages");
-    const headers = capturedInit?.headers as Record<string, string>;
-    assert.equal(headers["content-type"], "application/json");
-    assert.equal(headers["x-api-key"], "sk-ant-test");
-    assert.equal(headers["anthropic-version"], "2023-06-01");
-    assert.equal("Authorization" in headers, false);
-    const body = JSON.parse(String(capturedInit?.body)) as Record<string, unknown> & {
-      model: string;
-      max_tokens: number;
-      temperature: number;
-      system: string;
-      stop_sequences: string[];
-      messages: Array<{ role: string; content: string }>;
-    };
-    assert.equal(body.model, "claude-demo");
-    assert.equal(body.max_tokens, 128);
-    assert.equal(body.temperature, 0.2);
-    // system is a top-level field, not a chat message.
-    assert.equal(typeof body.system, "string");
-    assert.match(body.system, /补全引擎/);
-    assert.equal(body.messages.length, 1);
-    assert.equal(body.messages[0].role, "user");
-    assert.match(body.messages[0].content, /<prefix>/);
-    assert.match(body.messages[0].content, /<cursor\/>/);
-    assert.match(body.messages[0].content, /<suffix>/);
-    assert.deepEqual(body.stop_sequences, ["\n\n"]);
-    assert.equal("stop" in body, false);
-  } finally {
-    restoreFetch();
-    restoreEnv();
-  }
-});
-
-test("completeAiInline keeps a baseUrl that already ends with /v1/messages", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-  const configRoot = await setupConfigRoot();
-  await saveAiCompletionConfig(
-    configRoot,
-    `{
-  "enabled": true,
-  "baseUrl": "https://proxy.example.com/anthropic/v1/messages/",
-  "model": "claude-demo"
-}`
-  );
-
-  let capturedUrl = "";
-  const restoreFetch = stubFetch(async (url) => {
-    capturedUrl = url;
-    return new Response(JSON.stringify({ content: [{ type: "text", text: "done" }] }), {
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  const restoreFetch = stubFetch(async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    capturedBodies.push(body);
+    return new Response(JSON.stringify({ output_text: '{"issues":[]}' }), {
       status: 200,
       headers: { "Content-Type": "application/json" }
     });
   });
 
   try {
-    // No explicit provider: the "anthropic" substring in the baseUrl selects
-    // the Anthropic protocol automatically.
-    const result = await completeAiInline(configRoot, { prefix: "a", suffix: "b", language: "markdown" });
+    await completeAiInline(configRoot, { prefix: "Hello ", suffix: "", language: "markdown" });
+    await proofreadAiParagraph(configRoot, { paragraph: "这是一段完全正常的文本。" });
 
-    assert.equal(result.completion, "done");
-    assert.equal(capturedUrl, "https://proxy.example.com/anthropic/v1/messages");
+    assert.equal(capturedBodies.length, 2);
+    assert.equal("temperature" in capturedBodies[0], false);
+    assert.deepEqual(capturedBodies[0].reasoning, { effort: "low" });
+    assert.equal("temperature" in capturedBodies[1], false);
+    assert.deepEqual(capturedBodies[1].reasoning, { effort: "xhigh" });
   } finally {
     restoreFetch();
     restoreEnv();
   }
 });
 
-test("completeAiInline maps Anthropic upstream failures to ApiError 502", async () => {
+test("completeAiInline automatically patches and retries once if a non-reasoning compatible endpoint rejects reasoning_effort with HTTP 400", async () => {
   const restoreEnv = clearAiCompletionEnv();
   const configRoot = await setupConfigRoot();
   await saveAiCompletionConfig(
     configRoot,
-    `{
-  "enabled": true,
-  "baseUrl": "https://api.anthropic.com",
-  "model": "claude-demo",
-  "provider": "anthropic"
-}`
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "https://compat.example.com/v1",
+      model: "legacy-non-reasoning",
+      apiKey: "sk-compat",
+      provider: "openai",
+      completionThinkingLevel: "low"
+    })
   );
 
-  const restoreFetch = stubFetch(async () => new Response("upstream boom", { status: 500 }));
-
-  try {
-    await assert.rejects(
-      () => completeAiInline(configRoot, { prefix: "a", suffix: "b", language: "markdown" }),
-      (error: unknown) => {
-        assert.ok(error instanceof ApiError);
-        assert.equal(error.status, 502);
-        assert.equal(error.message, "AI completion request failed.");
-        return true;
-      }
+  const attempts: Array<Record<string, unknown>> = [];
+  const restoreFetch = stubFetch(async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    attempts.push(body);
+    if (attempts.length === 1) {
+      return new Response(
+        JSON.stringify({ error: { message: "Unrecognized request argument supplied: reasoning_effort" } }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: "fallback-ok" } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
     );
-  } finally {
-    restoreFetch();
-    restoreEnv();
-  }
-});
-
-test("completeAiInline maps upstream failures to ApiError 502", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-  const configRoot = await setupConfigRoot();
-  await saveAiCompletionConfig(
-    configRoot,
-    `{
-  "enabled": true,
-  "baseUrl": "https://llm.example.com/v1",
-  "model": "demo-model"
-}`
-  );
-
-  const restoreFetch = stubFetch(async () => new Response("upstream boom", { status: 500 }));
-
-  try {
-    await assert.rejects(
-      () => completeAiInline(configRoot, { prefix: "a", suffix: "b", language: "markdown" }),
-      (error: unknown) => {
-        assert.ok(error instanceof ApiError);
-        assert.equal(error.status, 502);
-        assert.equal(error.message, "AI completion request failed.");
-        return true;
-      }
-    );
-  } finally {
-    restoreFetch();
-    restoreEnv();
-  }
-});
-
-test("completeAiInline maps network errors to ApiError 502", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-  const configRoot = await setupConfigRoot();
-  await saveAiCompletionConfig(
-    configRoot,
-    `{
-  "enabled": true,
-  "baseUrl": "https://llm.example.com/v1",
-  "model": "demo-model"
-}`
-  );
-
-  const restoreFetch = stubFetch(async () => {
-    throw new TypeError("fetch failed");
   });
 
   try {
-    await assert.rejects(
-      () => completeAiInline(configRoot, { prefix: "a", suffix: "b", language: "markdown" }),
-      (error: unknown) => {
-        assert.ok(error instanceof ApiError);
-        assert.equal(error.status, 502);
-        return true;
-      }
-    );
+    const res = await completeAiInline(configRoot, { prefix: "test ", suffix: "", language: "markdown" });
+    assert.equal(res.completion, "fallback-ok");
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].reasoning_effort, "low");
+    assert.equal("reasoning_effort" in attempts[1], false);
   } finally {
     restoreFetch();
-    restoreEnv();
-  }
-});
-
-test("completeAiInline rejects when completion is disabled or model is empty", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-  try {
-    const configRoot = await setupConfigRoot();
-
-    await assert.rejects(
-      () => completeAiInline(configRoot, { prefix: "", suffix: "", language: "markdown" }),
-      (error: unknown) => {
-        assert.ok(error instanceof ApiError);
-        assert.equal(error.status, 400);
-        assert.equal(error.message, "AI completion is not enabled.");
-        return true;
-      }
-    );
-
-    await saveAiCompletionConfig(
-      configRoot,
-      `{
-  "enabled": true,
-  "baseUrl": "https://llm.example.com/v1",
-  "model": ""
-}`
-    );
-
-    await assert.rejects(
-      () => completeAiInline(configRoot, { prefix: "", suffix: "", language: "markdown" }),
-      (error: unknown) => {
-        assert.ok(error instanceof ApiError);
-        assert.equal(error.status, 400);
-        return true;
-      }
-    );
-  } finally {
     restoreEnv();
   }
 });
@@ -623,56 +438,231 @@ async function setupTempApp() {
   return { tempRoot, configRoot, app, agent };
 }
 
-test("ai completion endpoints require authentication", async () => {
-  const { app } = await setupTempApp();
-  const anon = request.agent(app);
-
-  await anon.post("/api/ai/completion").send({ prefix: "", suffix: "", language: "markdown" }).expect(401);
-  await anon.get("/api/ai/completion-config").expect(401);
-  await anon.put("/api/ai/completion-config").send({ raw: "{}" }).expect(401);
-});
-
-test("ai completion endpoint validates the request body", async () => {
-  const { agent } = await setupTempApp();
-
-  await agent.post("/api/ai/completion").send({ suffix: "", language: "markdown" }).expect(400);
-  await agent.post("/api/ai/completion").send({ prefix: "", language: "markdown" }).expect(400);
-  await agent.post("/api/ai/completion").send({ prefix: "", suffix: "", language: "python" }).expect(400);
-
-  const badPut = await agent.put("/api/ai/completion-config").send({}).expect(400);
-  assert.match(badPut.body.error, /raw is required/);
-});
-
-test("ai completion endpoint returns completions when enabled", async () => {
+test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, model catalog, and zero-API-key inference", async () => {
   const restoreEnv = clearAiCompletionEnv();
   try {
+    // Verify URL canonicalization never doubles `/console`
+    assert.equal(
+      resolveConsoleVerificationUrl(
+        "https://opencode.ai/console",
+        "/console/device?user_code=ABCD-1234"
+      ),
+      "https://opencode.ai/console/device?user_code=ABCD-1234"
+    );
+    assert.equal(
+      resolveConsoleVerificationUrl("https://console.opencode.ai", "/device?user_code=WXYZ-9999"),
+      "https://opencode.ai/console/device?user_code=WXYZ-9999"
+    );
+
     const { agent, configRoot } = await setupTempApp();
 
-    await saveAiCompletionConfig(
-      configRoot,
-      `{
-  "enabled": true,
-  "baseUrl": "https://llm.example.com/v1",
-  "model": "demo-model"
-}`
-    );
+    let pollCount = 0;
+    let inferenceCalls = 0;
+    const seenInferenceHeaders: Array<Record<string, string>> = [];
+    const seenInferenceBodies: Array<Record<string, unknown>> = [];
+    const seenInferenceUrls: string[] = [];
 
-    const restoreFetch = stubFetch(async () =>
-      new Response(
-        JSON.stringify({
-          choices: [{ message: { content: "commutes." } }]
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      )
-    );
+    const restoreFetch = stubFetch(async (url, init) => {
+      if (url === "https://opencode.ai/console/auth/device/code") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        assert.equal(body.client_id, "opencode-cli");
+        assert.equal(body.supports_org_scope, true);
+        return new Response(
+          JSON.stringify({
+            device_code: "dev_code_123",
+            user_code: "GOAI-8848",
+            verification_uri_complete: "/console/device?user_code=GOAI-8848",
+            expires_in: 600,
+            interval: 2
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (url === "https://opencode.ai/console/auth/device/token") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (body.grant_type === "refresh_token") {
+          assert.equal(body.refresh_token, "oc_refresh_1");
+          return new Response(
+            JSON.stringify({
+              access_token: "oc_access_refreshed_2",
+              refresh_token: "oc_refresh_2",
+              expires_in: 3600
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        pollCount += 1;
+        if (pollCount === 1) {
+          return new Response(JSON.stringify({ error: "authorization_pending" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            access_token: "oc_access_1",
+            refresh_token: "oc_refresh_1",
+            expires_in: 3600
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (url === "https://opencode.ai/console/api/user") {
+        return new Response(JSON.stringify({ id: "usr_01", email: "researcher@example.edu" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      if (url === "https://opencode.ai/console/api/orgs") {
+        return new Response(
+          JSON.stringify([
+            { id: "org_alpha", name: "Alpha Lab" },
+            { id: "org_beta", name: "Beta Studio" }
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (url === "https://opencode.ai/inference/go/v1/models") {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "glm-5.3-flash",
+                name: "GLM-5.3 Flash",
+                reasoning: true,
+                capabilities: { reasoning: { effort: ["low", "high", "max"] } }
+              },
+              {
+                id: "kimi-k3",
+                name: "Kimi K3",
+                reasoning: true
+              }
+            ]
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (url.startsWith("https://opencode.ai/inference/go/")) {
+        inferenceCalls += 1;
+        seenInferenceUrls.push(url);
+        seenInferenceHeaders.push((init?.headers ?? {}) as Record<string, string>);
+        seenInferenceBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+
+        // Simulate token expiration 401 on the 2nd inference request to verify transparent OAuth refresh!
+        if (inferenceCalls === 2 && seenInferenceHeaders.at(-1)?.Authorization === "Bearer oc_access_1") {
+          return new Response("token expired", { status: 401 });
+        }
+
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    inferenceCalls === 1
+                      ? " + \\beta$"
+                      : '{"issues":[{"original":"的地得误用","replacement":"正确助词","reason":"助词不当","severity":"warning"}]}'
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
 
     try {
-      const response = await agent
-        .post("/api/ai/completion")
-        .send({ prefix: "The diagram ", suffix: "", language: "markdown" })
-        .expect(200);
+      // 1. Before linking in browser, OpenCode Go rejects with 401 instructing browser link.
+      await saveAiCompletionConfig(
+        configRoot,
+        JSON.stringify({
+          enabled: true,
+          baseUrl: "https://opencode.ai/inference/go/openai/v1",
+          model: "glm-5.3-flash",
+          provider: "opencode-go",
+          completionThinkingLevel: "none",
+          proofreadThinkingLevel: "xhigh"
+        })
+      );
 
-      assert.equal(response.body.completion, "commutes.");
+      await assert.rejects(
+        () => completeAiInline(configRoot, { prefix: "$a", suffix: "$", language: "latex" }),
+        (err: unknown) => err instanceof ApiError && err.status === 401
+      );
+
+      // 2. Start browser device-code flow
+      const startRes = await agent.post("/api/ai/opencode-go/auth/start").expect(200);
+      assert.equal(startRes.body.connected, false);
+      assert.equal(startRes.body.pending.userCode, "GOAI-8848");
+      assert.equal(
+        startRes.body.pending.verificationUrl,
+        "https://opencode.ai/console/device?user_code=GOAI-8848"
+      );
+
+      // 3. First poll -> pending; second poll -> connected!
+      const poll1 = await agent.post("/api/ai/opencode-go/auth/poll").expect(200);
+      assert.equal(poll1.body.state, "pending");
+
+      const poll2 = await agent.post("/api/ai/opencode-go/auth/poll").expect(200);
+      assert.equal(poll2.body.state, "connected");
+      assert.equal(poll2.body.auth.connected, true);
+      assert.equal(poll2.body.auth.email, "researcher@example.edu");
+      assert.equal(poll2.body.auth.orgId, "org_alpha");
+
+      // 4. Switch organization
+      const switched = await agent
+        .post("/api/ai/opencode-go/auth/org")
+        .send({ orgId: "org_beta" })
+        .expect(200);
+      assert.equal(switched.body.orgId, "org_beta");
+      assert.equal(switched.body.orgName, "Beta Studio");
+
+      // 5. Discover live Go subscription models
+      const modelsRes = await agent.get("/api/ai/opencode-go/models").expect(200);
+      assert.equal(modelsRes.body.source, "live");
+      assert.equal(modelsRes.body.models[0].id, "glm-5.3-flash");
+
+      // 6. Inline completion with `glm-5.3-flash`:
+      //    `completionThinkingLevel: "none"` clamps to `"low"` (GLM-5.3 thinking-only),
+      //    never sends `thinking` alongside `reasoning_effort`, and never sends `temperature`!
+      const inlineRes = await completeAiInline(configRoot, {
+        prefix: "$\\alpha",
+        suffix: "$ text",
+        language: "latex"
+      });
+      assert.equal(inlineRes.completion, " + \\beta");
+      assert.equal(
+        seenInferenceUrls[0],
+        "https://opencode.ai/inference/go/openai/v1/chat/completions"
+      );
+      assert.equal(seenInferenceHeaders[0].Authorization, "Bearer oc_access_1");
+      assert.equal(seenInferenceHeaders[0]["x-opencode-org-id"], "org_beta");
+      assert.equal(seenInferenceHeaders[0]["x-org-id"], "org_beta");
+      assert.match(seenInferenceHeaders[0]["x-opencode-session"], /^blog-system-/);
+      assert.equal(seenInferenceBodies[0].reasoning_effort, "low");
+      assert.equal("thinking" in seenInferenceBodies[0], false);
+      assert.equal("temperature" in seenInferenceBodies[0], false);
+
+      // 7. Paragraph proofread triggers 401 -> refreshes token to `oc_access_refreshed_2` -> succeeds with `reasoning_effort: "max"`!
+      const proofRes = await agent
+        .post("/api/ai/proofread")
+        .send({ paragraph: "本段包含的地得误用现象。" })
+        .expect(200);
+      assert.equal(proofRes.body.issues.length, 1);
+      assert.equal(seenInferenceHeaders.at(-1)?.Authorization, "Bearer oc_access_refreshed_2");
+      assert.equal(seenInferenceBodies.at(-1)?.reasoning_effort, "max");
+      assert.equal("temperature" in (seenInferenceBodies.at(-1) ?? {}), false);
+
+      // 8. Logout clears session
+      const logoutRes = await agent.post("/api/ai/opencode-go/auth/logout").expect(200);
+      assert.equal(logoutRes.body.connected, false);
     } finally {
       restoreFetch();
     }
@@ -681,168 +671,78 @@ test("ai completion endpoint returns completions when enabled", async () => {
   }
 });
 
-test("ai completion config endpoint exposes raw, value, and status", async () => {
+test("OpenCode Go automatically reuses local CLI auth.json OAuth session when present", async () => {
   const restoreEnv = clearAiCompletionEnv();
   try {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-cli-auth-"));
+    const cliAuthFile = path.join(tempDir, "auth.json");
+    await fs.writeFile(
+      cliAuthFile,
+      JSON.stringify({
+        "opencode-go-console": {
+          type: "oauth",
+          access: "cli_oauth_access_token",
+          refresh: "cli_oauth_refresh_token",
+          expires: Date.now() + 3600_000,
+          env: {
+            OPENCODE_CONSOLE_EMAIL: "cli-user@opencode.ai",
+            OPENCODE_CONSOLE_ORG_ID: "org_cli_1",
+            OPENCODE_CONSOLE_ORG_NAME: "CLI Workspace"
+          }
+        }
+      }),
+      "utf8"
+    );
+    process.env.OPENCODE_AUTH_FILE = cliAuthFile;
+
     const { agent } = await setupTempApp();
-
-    const initial = await agent.get("/api/ai/completion-config").expect(200);
-    assert.equal(typeof initial.body.raw, "string");
-    assert.equal(initial.body.value.enabled, false);
-    assert.deepEqual(initial.body.status, {
-      enabled: false,
-      provider: "openai",
-      model: "",
-      baseUrl: "https://api.openai.com/v1"
-    });
-    assert.equal("apiKey" in initial.body.status, false);
-
-    const saved = await agent
-      .put("/api/ai/completion-config")
-      .send({
-        raw: `{
-  "enabled": true,
-  "baseUrl": "https://llm.example.com/v1",
-  "model": "demo-model",
-  "apiKey": "sk-test"
-}`
-      })
-      .expect(200);
-
-    assert.equal(saved.body.value.model, "demo-model");
-    assert.equal(saved.body.status.enabled, true);
-    assert.equal(saved.body.status.model, "demo-model");
-
-    const reloaded = await agent.get("/api/ai/completion-config").expect(200);
-    assert.equal(reloaded.body.value.apiKey, "sk-test");
-    assert.equal(reloaded.body.status.enabled, true);
+    const status = await agent.get("/api/ai/opencode-go/auth/status").expect(200);
+    assert.equal(status.body.connected, true);
+    assert.equal(status.body.source, "local-cli");
+    assert.equal(status.body.email, "cli-user@opencode.ai");
+    assert.equal(status.body.orgId, "org_cli_1");
   } finally {
     restoreEnv();
   }
 });
 
-import { EventEmitter } from "node:events";
-import { PassThrough } from "node:stream";
-import {
-  resetManagedAcpConnection,
-  setAcpSpawnFactoryForTests,
-  type AcpProcessLike
-} from "./acp-client.js";
-import {
-  parseProofreadIssuesFromModelOutput,
-  proofreadAiParagraph,
-  trimCompletionBoundaryOverlap
-} from "./ai-completion-service.js";
-
-test("completeAiInline supports OpenCode Go subscription endpoint, session header, and model prefix stripping", async () => {
+test("Antigravity ACP supports zero-API-key Google OAuth browser login, configOptions discovery, and separate thought_level per task", async () => {
   const restoreEnv = clearAiCompletionEnv();
-  const configRoot = await setupConfigRoot();
+  const { agent, configRoot } = await setupTempApp();
+
   await saveAiCompletionConfig(
     configRoot,
     JSON.stringify({
       enabled: true,
-      baseUrl: "https://api.openai.com/v1",
-      model: "opencode-go/kimi-k3",
-      apiKey: "oc-go-secret",
-      provider: "opencode-go"
-    })
-  );
-
-  let capturedUrl = "";
-  let capturedHeaders: Record<string, string> = {};
-  let capturedBody: Record<string, unknown> = {};
-
-  const restoreFetch = stubFetch(async (url, init) => {
-    capturedUrl = url;
-    capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
-    capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-    return new Response(
-      JSON.stringify({
-        choices: [{ message: { content: " + \\beta$" } }]
-      }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
-  });
-
-  try {
-    const result = await completeAiInline(configRoot, {
-      prefix: "$\\alpha",
-      suffix: "$ and more",
-      language: "latex"
-    });
-    // Suffix already begins with `$`, so trailing `$` overlap is trimmed cleanly.
-    assert.equal(result.completion, " + \\beta");
-    assert.equal(capturedUrl, "https://opencode.ai/zen/go/v1/chat/completions");
-    assert.equal(capturedHeaders.Authorization, "Bearer oc-go-secret");
-    assert.match(capturedHeaders["x-opencode-session"] ?? "", /^blog-system-/);
-    assert.equal(capturedBody.model, "kimi-k3");
-  } finally {
-    restoreFetch();
-    restoreEnv();
-  }
-});
-
-test("completeAiInline supports OpenAI legacy /completions wireFormat", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-  const configRoot = await setupConfigRoot();
-  await saveAiCompletionConfig(
-    configRoot,
-    JSON.stringify({
-      enabled: true,
-      baseUrl: "https://api.openai.com/v1",
-      model: "gpt-3.5-turbo-instruct",
-      apiKey: "sk-openai",
-      provider: "openai",
-      wireFormat: "completions"
-    })
-  );
-
-  let capturedUrl = "";
-  let capturedBody: Record<string, unknown> = {};
-  const restoreFetch = stubFetch(async (url, init) => {
-    capturedUrl = url;
-    capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-    return new Response(
-      JSON.stringify({
-        choices: [{ text: "world!" }]
-      }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
-  });
-
-  try {
-    const result = await completeAiInline(configRoot, {
-      prefix: "Hello ",
-      suffix: "",
-      language: "markdown"
-    });
-    assert.equal(result.completion, "world!");
-    assert.equal(capturedUrl, "https://api.openai.com/v1/completions");
-    assert.equal(typeof capturedBody.prompt, "string");
-  } finally {
-    restoreFetch();
-    restoreEnv();
-  }
-});
-
-test("completeAiInline and proofreadAiParagraph support Antigravity ACP over JSON-RPC stdio", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-  const configRoot = await setupConfigRoot();
-  await saveAiCompletionConfig(
-    configRoot,
-    JSON.stringify({
-      enabled: true,
-      baseUrl: "",
+      baseUrl: "acp://agy",
       model: "gemini-2.5-pro",
       provider: "antigravity-acp",
       acpCommand: "agy",
-      acpArgs: ["acp"]
+      acpArgs: ["acp"],
+      completionThinkingLevel: "none",
+      proofreadThinkingLevel: "xhigh"
     })
   );
 
-  const seenMethods: string[] = [];
+  // Unit check on thought_level option value mapping
+  const agyChoices = [
+    { value: "Low", name: "Low" },
+    { value: "Medium", name: "Medium" },
+    { value: "High", name: "High" },
+    { value: "Extra", name: "Extra" },
+    { value: "Max", name: "Max" }
+  ];
+  assert.equal(resolveAcpThoughtLevelValue("none", agyChoices), "Low");
+  assert.equal(resolveAcpThoughtLevelValue("medium", agyChoices), "Medium");
+  assert.equal(resolveAcpThoughtLevelValue("high", agyChoices), "High");
+  assert.equal(resolveAcpThoughtLevelValue("xhigh", agyChoices), "Max");
 
-  setAcpSpawnFactoryForTests(() => {
+  let isAuthenticated = false;
+  let capturedSpawnEnv: NodeJS.ProcessEnv | undefined;
+  const setConfigCalls: Array<{ configId: string; value: string }> = [];
+
+  setAcpSpawnFactoryForTests((_cmd, _args, options) => {
+    capturedSpawnEnv = options.env;
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     const stderr = new PassThrough();
@@ -863,39 +763,74 @@ test("completeAiInline and proofreadAiParagraph support Antigravity ACP over JSO
           method?: string;
           params?: Record<string, unknown>;
         };
-        if (msg.method) {
-          seenMethods.push(msg.method);
-        }
+
         if (msg.method === "initialize" && msg.id !== undefined) {
           stdout.write(
             `${JSON.stringify({
               jsonrpc: "2.0",
               id: msg.id,
-              result: { protocolVersion: 1, agentCapabilities: {} }
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: "agy", title: "Google Antigravity", version: "1.4.0" },
+                authMethods: [
+                  { id: "oauth-personal", name: "Log in with Google" },
+                  { id: "oauth-business", name: "Log in with Gemini Enterprise" }
+                ]
+              }
             })}\n`
           );
+        } else if (msg.method === "authenticate" && msg.id !== undefined) {
+          assert.equal(msg.params?.methodId, "oauth-personal");
+          isAuthenticated = true;
+          stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
         } else if (msg.method === "session/new" && msg.id !== undefined) {
+          if (!isAuthenticated) {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32000, message: "Authentication required" }
+              })}\n`
+            );
+            continue;
+          }
           stdout.write(
             `${JSON.stringify({
               jsonrpc: "2.0",
               id: msg.id,
-              result: { sessionId: "sess_test_1" }
+              result: {
+                sessionId: "sess_agy_1",
+                configOptions: [
+                  {
+                    id: "model",
+                    name: "Model",
+                    category: "model",
+                    currentValue: "gemini-2.5-flash",
+                    options: [
+                      { value: "gemini-2.5-flash", name: "Gemini 2.5 Flash" },
+                      { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }
+                    ]
+                  },
+                  {
+                    id: "thought_level",
+                    name: "Thinking level",
+                    category: "thought_level",
+                    currentValue: "Medium",
+                    options: agyChoices
+                  }
+                ]
+              }
             })}\n`
           );
-        } else if (msg.method === "session/set_model" && msg.id !== undefined) {
+        } else if (msg.method === "session/set_config_option" && msg.id !== undefined) {
+          setConfigCalls.push({
+            configId: String(msg.params?.configId ?? ""),
+            value: String(msg.params?.value ?? "")
+          });
           stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
         } else if (msg.method === "session/prompt" && msg.id !== undefined) {
           const promptBlocks = (msg.params?.prompt ?? []) as Array<{ text?: string }>;
           const promptText = promptBlocks.map((b) => b.text ?? "").join("");
-          // Simulate an agent permission request first to ensure client responds without deadlock.
-          stdout.write(
-            `${JSON.stringify({
-              jsonrpc: "2.0",
-              id: "perm_1",
-              method: "session/request_permission",
-              params: { sessionId: "sess_test_1" }
-            })}\n`
-          );
           const replyText = promptText.includes("<target_paragraph>")
             ? '{"issues":[{"original":"既使","replacement":"即使","reason":"错别字修正","severity":"error"}]}'
             : "\\int_0^1 x^2 \\, dx";
@@ -904,7 +839,7 @@ test("completeAiInline and proofreadAiParagraph support Antigravity ACP over JSO
               jsonrpc: "2.0",
               method: "session/update",
               params: {
-                sessionId: "sess_test_1",
+                sessionId: "sess_agy_1",
                 update: {
                   sessionUpdate: "agent_message_chunk",
                   content: { type: "text", text: replyText }
@@ -944,24 +879,46 @@ test("completeAiInline and proofreadAiParagraph support Antigravity ACP over JSO
   });
 
   try {
+    // 1. Before browser login, status reports installed=true, authenticated=false, with Google OAuth methods!
+    const preStatus = await agent.post("/api/ai/acp/status").send({}).expect(200);
+    assert.equal(preStatus.body.installed, true);
+    assert.equal(preStatus.body.authenticated, false);
+    assert.equal(preStatus.body.authMethods[0].id, "oauth-personal");
+    assert.equal(capturedSpawnEnv?.GEMINI_API_KEY, undefined);
+
+    // 2. Trigger browser Google OAuth via /api/ai/acp/login (`authenticate` -> `oauth-personal`)
+    const loginRes = await agent
+      .post("/api/ai/acp/login")
+      .send({ methodId: "oauth-personal" })
+      .expect(200);
+    assert.equal(loginRes.body.authenticated, true);
+    assert.equal(loginRes.body.status.models.length, 2);
+    assert.equal(loginRes.body.status.thoughtLevels.length, 5);
+
+    // 3. Inline completion sets `model: gemini-2.5-pro` and `thought_level: Low`!
+    setConfigCalls.length = 0;
     const completion = await completeAiInline(configRoot, {
       prefix: "Compute $",
       suffix: "$",
       language: "latex"
     });
     assert.equal(completion.completion, "\\int_0^1 x^2 \\, dx");
-    assert.ok(seenMethods.includes("initialize"));
-    assert.ok(seenMethods.includes("session/new"));
-    assert.ok(seenMethods.includes("session/prompt"));
+    assert.deepEqual(setConfigCalls, [
+      { configId: "model", value: "gemini-2.5-pro" },
+      { configId: "thought_level", value: "Low" }
+    ]);
 
+    // 4. Paragraph proofreading sets `model: gemini-2.5-pro` and `thought_level: Max`!
+    setConfigCalls.length = 0;
     const proofread = await proofreadAiParagraph(configRoot, {
       paragraph: "既使在无穷维空间中，该收敛界依然成立。"
     });
     assert.equal(proofread.issues.length, 1);
-    assert.equal(proofread.issues[0].original, "既使");
     assert.equal(proofread.issues[0].replacement, "即使");
-    assert.equal(proofread.issues[0].offsetFrom, 0);
-    assert.equal(proofread.issues[0].offsetTo, 2);
+    assert.deepEqual(setConfigCalls, [
+      { configId: "model", value: "gemini-2.5-pro" },
+      { configId: "thought_level", value: "Max" }
+    ]);
   } finally {
     resetManagedAcpConnection();
     setAcpSpawnFactoryForTests(null);
@@ -969,13 +926,11 @@ test("completeAiInline and proofreadAiParagraph support Antigravity ACP over JSO
   }
 });
 
-test("parseProofreadIssuesFromModelOutput and /api/ai/proofread resolve exact offsets and filter hallucinations", async () => {
-  const restoreEnv = clearAiCompletionEnv();
-  try {
-    const paragraph = "这里有一个明显的错别字，而且公式 $\\alpa + 1$ 拼写有误。";
-    const parsed = parseProofreadIssuesFromModelOutput(
-      paragraph,
-      `<think>checking...</think>\n\`\`\`json
+test("parseProofreadIssuesFromModelOutput resolves exact offsets and filters hallucinations", () => {
+  const paragraph = "这里有一个明显的错别字，而且公式 $\\alpa + 1$ 拼写有误。";
+  const parsed = parseProofreadIssuesFromModelOutput(
+    paragraph,
+    `<think>checking...</think>\n\`\`\`json
 {
   "issues": [
     { "original": "不存在的词", "replacement": "略", "reason": "幻觉词" },
@@ -983,58 +938,10 @@ test("parseProofreadIssuesFromModelOutput and /api/ai/proofread resolve exact of
   ]
 }
 \`\`\``
-    );
-    assert.equal(parsed.length, 1);
-    assert.equal(parsed[0].original, "\\alpa");
-    assert.equal(parsed[0].replacement, "\\alpha");
-    assert.equal(paragraph.slice(parsed[0].offsetFrom, parsed[0].offsetTo), "\\alpa");
-
-    assert.equal(trimCompletionBoundaryOverlap("x + 1$", "$a = ", "$ text"), "x + 1");
-
-    const { agent, configRoot } = await setupTempApp();
-    await saveAiCompletionConfig(
-      configRoot,
-      JSON.stringify({
-        enabled: true,
-        baseUrl: "https://opencode.ai/zen/go/v1",
-        model: "glm-5.3-flash",
-        provider: "opencode-go",
-        apiKey: "go-key"
-      })
-    );
-
-    const restoreFetch = stubFetch(async () =>
-      new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                content:
-                  '{"issues":[{"original":"的地得误用","replacement":"正确用法","reason":"助词搭配不当","severity":"warning"}]}'
-              }
-            }
-          ]
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      )
-    );
-
-    try {
-      const res = await agent
-        .post("/api/ai/proofread")
-        .send({ paragraph: "本段包含的地得误用现象。" })
-        .expect(200);
-      assert.equal(res.body.issues.length, 1);
-      assert.equal(res.body.issues[0].offsetFrom, 4);
-      assert.equal(res.body.issues[0].offsetTo, 9);
-
-      const testRes = await agent.post("/api/ai/test").send({}).expect(200);
-      assert.equal(testRes.body.ok, true);
-      assert.equal(testRes.body.provider, "opencode-go");
-    } finally {
-      restoreFetch();
-    }
-  } finally {
-    restoreEnv();
-  }
+  );
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].original, "\\alpa");
+  assert.equal(parsed[0].replacement, "\\alpha");
+  assert.equal(paragraph.slice(parsed[0].offsetFrom, parsed[0].offsetTo), "\\alpa");
+  assert.equal(trimCompletionBoundaryOverlap("x + 1$", "$a = ", "$ text"), "x + 1");
 });

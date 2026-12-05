@@ -1,19 +1,23 @@
 import type { PluginDefinition } from "../types";
 import { ThemePane } from "../panes/theme-pane";
-import { atelierLightTheme } from "../theme/atelier-light";
-import { evaDarkTheme } from "../theme/eva-dark";
+import {
+  tokyoNightLightTheme,
+  tokyoNightStormTheme,
+  tokyoNightTheme
+} from "../theme/tokyo-night";
 
 export const themePlugin: PluginDefinition = {
   id: "theme-system",
   label: "Theme System",
-  description: "Registers available workbench themes and exposes the theme picker command.",
+  description: "Registers Tokyo Night Material Design 3 workbench themes and site theme tools.",
   activate(context) {
-    context.registerTheme(evaDarkTheme);
-    context.registerTheme(atelierLightTheme);
+    context.registerTheme(tokyoNightTheme);
+    context.registerTheme(tokyoNightStormTheme);
+    context.registerTheme(tokyoNightLightTheme);
     context.registerCommand({
       id: "preferences.changeTheme",
-      title: "Preferences: Change Theme",
-      keywords: ["theme", "color", "appearance"],
+      title: "Preferences: Change Editor Theme (Tokyo Night)",
+      keywords: ["theme", "color", "appearance", "tokyo", "night", "material", "dark", "light"],
       handler(api) {
         api.showThemePicker();
       }

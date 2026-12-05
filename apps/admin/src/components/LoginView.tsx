@@ -18,7 +18,6 @@ export function LoginView({
   error: string | null;
   onLogin: (username: string, password: string) => Promise<void>;
 }) {
-  // Prefill from the desktop shell when available; otherwise start empty.
   const [prefill] = useState(() => {
     try {
       return typeof window === "undefined" ? null : window.desktopAuth?.getCredentials() ?? null;
@@ -32,10 +31,14 @@ export function LoginView({
   return (
     <div className="login-shell">
       <div className="login-card">
-        <div>
-          <p className="title-overline">Knowledge Base Admin</p>
-          <h1>Admin Workbench</h1>
+        <div className="login-brand-row">
+          <div className="activity-brand">KB</div>
+          <div>
+            <p className="title-overline">Tokyo Night · Material Workbench</p>
+            <h1>Knowledge Base Studio</h1>
+          </div>
         </div>
+        <p className="body-muted">登录以进入文章编辑、公式实时预览与 AI 辅助写作工作台。</p>
         <form
           className="login-form"
           onSubmit={async (event) => {
@@ -45,14 +48,25 @@ export function LoginView({
         >
           <label>
             <span>Username</span>
-            <input value={username} onChange={(event) => setUsername(event.target.value)} />
+            <input
+              autoComplete="username"
+              placeholder="admin"
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+            />
           </label>
           <label>
             <span>Password</span>
-            <input type="password" value={password} onChange={(event) => setPassword(event.target.value)} />
+            <input
+              autoComplete="current-password"
+              type="password"
+              placeholder="••••••••"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
           </label>
           {error ? <p className="error-text">{error}</p> : null}
-          <button className="action-button primary" disabled={busy} type="submit">
+          <button className="action-button primary login-submit" disabled={busy} type="submit">
             {busy ? "Signing in..." : "Sign In"}
           </button>
         </form>

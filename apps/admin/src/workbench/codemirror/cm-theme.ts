@@ -44,7 +44,7 @@ export function createCmBaseTheme(): Extension {
     "&": {
       backgroundColor: "var(--wb-bg-elevated)",
       color: "var(--wb-foreground)",
-      fontFamily: "'Cascadia Code', 'Fira Code', monospace",
+      fontFamily: "var(--wb-font-mono, 'JetBrains Mono', 'Cascadia Code', 'Fira Code', monospace)",
       fontSize: "var(--wb-editor-font-size, 14px)",
       height: "100%"
     },
@@ -106,6 +106,8 @@ export function createCmBaseTheme(): Extension {
     ".cm-tooltip": {
       backgroundColor: "var(--wb-bg-sidebar)",
       border: "1px solid var(--wb-border)",
+      borderRadius: "10px",
+      boxShadow: "var(--wb-shadow-sm)",
       color: "var(--wb-foreground)"
     },
     ".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]": {

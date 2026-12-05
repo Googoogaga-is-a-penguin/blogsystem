@@ -6,7 +6,14 @@ import { openSearchPanel, searchKeymap, selectNextOccurrence } from "@codemirror
 import { EditorSelection, Prec, type Extension, type StateCommand } from "@codemirror/state";
 import { EditorView, keymap, type Command } from "@codemirror/view";
 
-import { acceptAiGhostSuggestion, clearAiGhostSuggestion } from "./cm-inline-completion";
+import { proofreadActiveParagraphCommand } from "./cm-ai-proofread";
+import { isCmImeActive } from "./cm-ime-guard";
+import {
+  acceptAiGhostNextWord,
+  acceptAiGhostSuggestion,
+  clearAiGhostSuggestion,
+  triggerAiGhostSuggestion
+} from "./cm-inline-completion";
 import { tabCompleteFromDocument } from "./cm-tab-completion";
 import { clearCmSnippet, nextCmSnippetField, prevCmSnippetField } from "./cm-snippets";
 import { orderedListEnterCommand } from "./cm-ordered-list";
@@ -89,7 +96,7 @@ export function createCompletionAwareEnterCommand(
     // During an IME composition the key belongs to the input method: never
     // intercept (a deferred newline dispatched mid-composition corrupts
     // CodeMirror's composition tracking — see cm-completion.ts).
-    if (view.compositionStarted) {
+    if (view.compositionStarted || isCmImeActive(view)) {
       return false;
     }
 
@@ -202,6 +209,9 @@ const workbenchKeymap = [
   { key: "Ctrl-d", run: selectNextOccurrenceCommand, preventDefault: true },
   { key: "Ctrl-Alt-ArrowUp", run: addCursorOnLine(-1), preventDefault: true },
   { key: "Ctrl-Alt-ArrowDown", run: addCursorOnLine(1), preventDefault: true },
+  { key: "Ctrl-ArrowRight", run: acceptAiGhostNextWord },
+  { key: "Alt-\\", run: triggerAiGhostSuggestion, preventDefault: true },
+  { key: "Alt-Shift-p", run: proofreadActiveParagraphCommand, preventDefault: true },
   // The CM search panel ships its own replace row, so Ctrl-H opens the same panel.
   { key: "Ctrl-f", run: openSearchPanel, preventDefault: true },
   { key: "Ctrl-h", run: openSearchPanel, preventDefault: true }

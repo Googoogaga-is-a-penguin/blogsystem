@@ -6,6 +6,7 @@ import { getErrorMessage, type FileSystemNode, type ThemeCssAssetConfig } from "
 import "./monaco-environment";
 
 import { LoginView } from "./components/LoginView";
+import { AiSettingsDialog } from "./workbench/ai-settings-dialog";
 import { PdfExportDialog } from "./workbench/pdf-export-dialog";
 import type { PdfExportSettings } from "./workbench/pdf-types";
 import { exportArticlePdf, resolveArticleContent } from "./workbench/pdf-export";
@@ -171,7 +172,17 @@ export function App() {
   const [previewRenderDialogOpen, setPreviewRenderDialogOpen] = useState(false);
   const [renderStyleAssetVersion, setRenderStyleAssetVersion] = useState(0);
   const [activeArticleLineNumber, setActiveArticleLineNumber] = useState<number | null>(null);
-  const [themeId, setThemeId] = useState(() => window.localStorage.getItem(THEME_STORAGE_KEY) ?? "eva-dark");
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
+  const [themeId, setThemeId] = useState(() => {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (!stored || stored === "eva-dark") {
+      return "tokyo-night";
+    }
+    if (stored === "atelier-light") {
+      return "tokyo-night-light";
+    }
+    return stored;
+  });
   const [disabledPluginIds, setDisabledPluginIds] = useState<string[]>(() => {
     try {
       const rawValue = window.localStorage.getItem(DISABLED_PLUGINS_STORAGE_KEY);
@@ -918,6 +929,7 @@ export function App() {
     setPageError,
     setPreviewVisible,
     setPublishBusy,
+    setAiSettingsOpen,
     setSidebarGroupId,
     setSidebarVisible,
     setTextInputDialog,
@@ -1231,6 +1243,25 @@ export function App() {
         <PreviewRenderDialog groups={enabledThemeGroups} onClose={() => setPreviewRenderDialogOpen(false)} />
       ) : null}
 
+      {aiSettingsOpen ? (
+        <AiSettingsDialog
+          initialPayload={aiCompletionConfigPayload}
+          onClose={() => setAiSettingsOpen(false)}
+          onOpenJsonConfig={() => void openConfigDocument("aiCompletion")}
+          onSaved={(savedPayload) => {
+            setAiCompletionConfigPayload(savedPayload);
+            draftValuesRef.current["config:aiCompletion"] = savedPayload.raw;
+            setDocuments((current) =>
+              current.map((doc) =>
+                doc.kind === "config" && doc.configKind === "aiCompletion"
+                  ? { ...doc, value: savedPayload.raw, savedValue: savedPayload.raw, dirty: false }
+                  : doc
+              )
+            );
+          }}
+        />
+      ) : null}
+
       {pdfExportTarget ? (
         <PdfExportDialog
           articlePath={pdfExportTarget.articlePath}
@@ -1266,6 +1297,7 @@ export function App() {
 
       <ActivityBar
         groupedPanes={groupedPanes}
+        onOpenAiSettings={() => setAiSettingsOpen(true)}
         openPalette={openPalette}
         setActivePaneByGroup={setActivePaneByGroup}
         setSidebarGroupId={setSidebarGroupId}

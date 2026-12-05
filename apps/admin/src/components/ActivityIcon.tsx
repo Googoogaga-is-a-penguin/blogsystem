@@ -1,6 +1,5 @@
 /**
- * Inline SVG glyph for the activity-bar / sidebar. Purely presentational:
- * takes an icon key and returns the matching 24x24 stroke SVG.
+ * Inline SVG glyph for the Material Design 3 activity rail & workbench actions.
  */
 export function ActivityIcon({ icon }: { icon: string }) {
   const commonProps = {
@@ -62,6 +61,22 @@ export function ActivityIcon({ icon }: { icon: string }) {
           <circle cx="16" cy="6.5" r="2" />
           <path d="M10 6.5h4" />
           <path d="M8 8.5v5a4 4 0 0 0 4 4h2" />
+        </svg>
+      );
+    case "ai":
+      return (
+        <svg {...commonProps}>
+          <path d="M12 3.5l1.9 4.6 4.6 1.9-4.6 1.9L12 16.5l-1.9-4.6-4.6-1.9 4.6-1.9z" />
+          <path d="M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z" />
+        </svg>
+      );
+    case "theme":
+      return (
+        <svg {...commonProps}>
+          <path d="M12 3.5a8.5 8.5 0 1 0 0 17h1.5a2 2 0 0 0 0-4H12a2 2 0 0 1 0-4h4.5a4 4 0 0 0 4-4c0-2.8-3.8-5-8.5-5z" />
+          <circle cx="8" cy="10" r="1" fill="currentColor" />
+          <circle cx="11" cy="7.5" r="1" fill="currentColor" />
+          <circle cx="15" cy="8" r="1" fill="currentColor" />
         </svg>
       );
     case "command":

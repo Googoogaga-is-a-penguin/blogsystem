@@ -28,6 +28,7 @@ import {
   isPreviewJumpClick,
   planInlineMathBoxes
 } from "./cm-live-preview-widgets";
+import { cmImeCompositionSettled, cmImeGuardExtension } from "./cm-ime-guard";
 import { getReadingMode, isInCursorRegion, setReadingMode } from "./cm-reading-mode";
 import {
   buildLivePreviewMathRanges,
@@ -1743,6 +1744,100 @@ test("inline math row widget key changes when inner formula shifts within consta
     assert.ok(widget2 !== null);
     assert.notEqual((widget1 as InlineMathRowWidget).key, (widget2 as InlineMathRowWidget).key);
     assert.equal((widget1 as InlineMathRowWidget).eq(widget2 as InlineMathRowWidget), false);
+  } finally {
+    setReadingMode("read");
+  }
+});
+
+// --- Bug 3.1 regressions: mid-formula wrap anchors & IME composition safety ---
+
+test("resolveInlineMathBandAnchor never anchors inside a formula right after opening $", () => {
+  const doc = EditorState.create({ doc: "前缀文本 $x_1 + x_2$ 后续文本\n" }).doc;
+  // Formula spans [5, 16]; if a soft-wrap occurred right after opening `$` (pos 6),
+  // the band anchor MUST clamp to >= formulaTo (16) and never split `$` from `x_1 + x_2$`.
+  assert.deepEqual(resolveInlineMathBandAnchor(doc, 16, 6), { anchor: 16, side: -1 });
+
+  // Nor may a preceding formula's band split a second formula `$y_1 + y_2$` on the same line:
+  const twoDoc = EditorState.create({ doc: "a $x$ mid $y_1+y_2$ tail\n" }).doc;
+  assert.deepEqual(
+    resolveInlineMathBandAnchor(twoDoc, 5, 11, [
+      { from: 2, to: 5 },
+      { from: 10, to: 19 }
+    ]),
+    { anchor: 19, side: -1 }
+  );
+});
+
+test("livePreviewDecorationsField clamps stale mid-formula wrapEnds outside the formula", () => {
+  setReadingMode("write");
+  try {
+    let state = EditorState.create({
+      doc: "前缀 $x_1 + x_2$ 后缀\n",
+      extensions: [cmLivePreview]
+    });
+    // Formula is [3, 14]; pass a wrapEnd of 4 (immediately after opening `$`).
+    state = state.update({ effects: setInlineMathWrapEnds.of(new Map([[3, 4]])) }).state;
+    assert.deepEqual(inlineMathBandSpecs(state), [{ from: 14, to: 14, side: -1 }]);
+  } finally {
+    setReadingMode("read");
+  }
+});
+
+test("livePreviewDecorationsField preserves widget identity during IME composition and rebuilds on settle", () => {
+  setReadingMode("write");
+  try {
+    let state = EditorState.create({
+      doc: "前 $x + 1$ 后\n",
+      extensions: [cmImeGuardExtension, cmLivePreview]
+    });
+    state = state.update({ effects: setInlineMathWrapEnds.of(new Map([[2, 11]])) }).state;
+
+    let initialWidget: InlineMathRowWidget | null = null;
+    state.field(livePreviewDecorationsField).decorations.between(0, state.doc.length, (_from, _to, deco) => {
+      if (deco.spec.widget instanceof InlineMathRowWidget) {
+        initialWidget = deco.spec.widget;
+      }
+    });
+    assert.ok(initialWidget !== null);
+    assert.equal(state.doc.sliceString(2, 9), "$x + 1$");
+
+    // Simulate Microsoft Pinyin typing `ni` -> `你好` right before `$x + 1$`
+    state = state.update({
+      changes: { from: 2, insert: "ni" },
+      selection: { anchor: 4 },
+      userEvent: "input.type.compose"
+    }).state;
+
+    // During composition, widget instance is mapped monotonically (same key/instance, no DOM split)
+    // and the opening `$` of `$x + 1$` remains intact at offset 4.
+    assert.equal(state.doc.sliceString(4, 11), "$x + 1$");
+    let midComposeWidget: InlineMathRowWidget | null = null;
+    state.field(livePreviewDecorationsField).decorations.between(0, state.doc.length, (_from, _to, deco) => {
+      if (deco.spec.widget instanceof InlineMathRowWidget) {
+        midComposeWidget = deco.spec.widget;
+      }
+    });
+    assert.equal(midComposeWidget, initialWidget);
+
+    // Commit candidate `你好` and fire settle effect
+    state = state.update({
+      changes: { from: 2, to: 4, insert: "你好" },
+      selection: { anchor: 4 },
+      userEvent: "input.type.compose"
+    }).state;
+    state = state.update({
+      effects: cmImeCompositionSettled.of(null)
+    }).state;
+
+    assert.equal(state.doc.sliceString(4, 11), "$x + 1$");
+    let settledWidget: InlineMathRowWidget | null = null;
+    state.field(livePreviewDecorationsField).decorations.between(0, state.doc.length, (_from, _to, deco) => {
+      if (deco.spec.widget instanceof InlineMathRowWidget) {
+        settledWidget = deco.spec.widget;
+      }
+    });
+    assert.ok(settledWidget !== null);
+    assert.deepEqual((settledWidget as InlineMathRowWidget).formulas, [{ from: 4, tex: "x + 1" }]);
   } finally {
     setReadingMode("read");
   }

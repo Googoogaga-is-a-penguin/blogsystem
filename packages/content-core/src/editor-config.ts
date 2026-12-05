@@ -76,14 +76,45 @@ export const keybindingSchema = {
   }
 } as const;
 
+export const AI_COMPLETION_PROVIDER_VALUES = [
+  "openai",
+  "opencode-go",
+  "antigravity-acp",
+  "anthropic"
+] as const;
+
+export type AiCompletionProvider = (typeof AI_COMPLETION_PROVIDER_VALUES)[number];
+
+export const AI_OPENAI_WIRE_FORMAT_VALUES = ["chat", "completions", "responses"] as const;
+
+export type AiOpenAiWireFormat = (typeof AI_OPENAI_WIRE_FORMAT_VALUES)[number];
+
 export interface AiCompletionConfig {
   enabled: boolean;
   baseUrl: string;
   model: string;
   apiKey?: string;
-  provider?: "openai" | "anthropic";
+  provider?: AiCompletionProvider;
+  wireFormat?: AiOpenAiWireFormat;
+  inlineCompletion?: boolean;
+  autoProofread?: boolean;
+  acpCommand?: string;
+  acpArgs?: string[];
   maxTokens?: number;
   temperature?: number;
+}
+
+export function isAiCompletionProvider(value: unknown): value is AiCompletionProvider {
+  return (
+    value === "openai" ||
+    value === "opencode-go" ||
+    value === "antigravity-acp" ||
+    value === "anthropic"
+  );
+}
+
+export function isAiOpenAiWireFormat(value: unknown): value is AiOpenAiWireFormat {
+  return value === "chat" || value === "completions" || value === "responses";
 }
 
 export const aiCompletionConfigSchema = {
@@ -95,7 +126,21 @@ export const aiCompletionConfigSchema = {
     baseUrl: { type: "string" },
     model: { type: "string" },
     apiKey: { type: "string" },
-    provider: { type: "string", enum: ["openai", "anthropic"] },
+    provider: {
+      type: "string",
+      enum: ["openai", "opencode-go", "antigravity-acp", "anthropic"]
+    },
+    wireFormat: {
+      type: "string",
+      enum: ["chat", "completions", "responses"]
+    },
+    inlineCompletion: { type: "boolean" },
+    autoProofread: { type: "boolean" },
+    acpCommand: { type: "string" },
+    acpArgs: {
+      type: "array",
+      items: { type: "string" }
+    },
     maxTokens: { type: "number" },
     temperature: { type: "number" }
   }
@@ -131,8 +176,28 @@ export function normalizeAiCompletionConfig(value: unknown): AiCompletionConfig 
     normalized.apiKey = source.apiKey;
   }
 
-  if (source.provider === "openai" || source.provider === "anthropic") {
+  if (isAiCompletionProvider(source.provider)) {
     normalized.provider = source.provider;
+  }
+
+  if (isAiOpenAiWireFormat(source.wireFormat)) {
+    normalized.wireFormat = source.wireFormat;
+  }
+
+  if (typeof source.inlineCompletion === "boolean") {
+    normalized.inlineCompletion = source.inlineCompletion;
+  }
+
+  if (typeof source.autoProofread === "boolean") {
+    normalized.autoProofread = source.autoProofread;
+  }
+
+  if (typeof source.acpCommand === "string") {
+    normalized.acpCommand = source.acpCommand;
+  }
+
+  if (Array.isArray(source.acpArgs) && source.acpArgs.every((entry) => typeof entry === "string")) {
+    normalized.acpArgs = [...source.acpArgs];
   }
 
   if (typeof source.maxTokens === "number" && Number.isFinite(source.maxTokens)) {

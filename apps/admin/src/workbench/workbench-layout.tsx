@@ -1,6 +1,10 @@
-import type { Dispatch, ReactNode, RefObject, SetStateAction } from "react";
+import { useSyncExternalStore, type Dispatch, type ReactNode, type RefObject, type SetStateAction } from "react";
 
 import type { AdminHomeConfig, ArticleSummary } from "@blog-system/content-core";
+import {
+  getAiCompletionStatus,
+  subscribeAiCompletionStatus
+} from "../ai-inline-completion";
 import { ActivityIcon } from "../components/ActivityIcon";
 import {
   closeDocument,
@@ -19,6 +23,7 @@ import type {
 
 interface ActivityBarProps {
   groupedPanes: Record<string, SidebarPaneItem[]>;
+  onOpenAiSettings?: () => void;
   openPalette: (mode: "commands" | "editors" | "themeGroupCreate" | "themes") => void;
   setActivePaneByGroup: Dispatch<SetStateAction<Record<string, string>>>;
   setSidebarGroupId: Dispatch<SetStateAction<PaneGroupId>>;
@@ -30,6 +35,7 @@ interface ActivityBarProps {
 
 export function ActivityBar({
   groupedPanes,
+  onOpenAiSettings,
   openPalette,
   setActivePaneByGroup,
   setSidebarGroupId,
@@ -38,41 +44,80 @@ export function ActivityBar({
   sidebarModules,
   sidebarVisible
 }: ActivityBarProps) {
+  const aiStatus = useSyncExternalStore(
+    subscribeAiCompletionStatus,
+    getAiCompletionStatus,
+    () => null
+  );
+
+  const aiEnabled = Boolean(aiStatus?.enabled);
+
   return (
     <div className="activity-bar">
-      <div className="activity-brand">KB</div>
-      {sidebarModules.map((group) => (
+      <div className="activity-brand" title="Tokyo Night Knowledge Base">
+        KB
+      </div>
+      <div className="activity-rail-group">
+        {sidebarModules.map((group) => (
+          <button
+            aria-label={group.title}
+            className={`activity-button ${sidebarVisible && sidebarGroupId === group.id ? "is-active" : ""}`}
+            key={group.id}
+            onClick={() => {
+              setSidebarGroupId(group.id);
+              setActivePaneByGroup((current) =>
+                current[group.id]
+                  ? current
+                  : {
+                      ...current,
+                      [group.id]: groupedPanes[group.id]?.[0]?.paneId ?? ""
+                    }
+              );
+              setSidebarVisible((current) => (sidebarGroupId === group.id ? !current : true));
+            }}
+            title={group.title}
+            type="button"
+          >
+            <ActivityIcon icon={group.icon} />
+          </button>
+        ))}
+      </div>
+      <div className="activity-rail-bottom">
+        {onOpenAiSettings ? (
+          <button
+            aria-label="AI Assistant Settings"
+            className={`activity-button activity-ai-button ${aiEnabled ? "is-ai-enabled" : ""}`}
+            onClick={onOpenAiSettings}
+            title={
+              aiEnabled
+                ? `AI 已启用 (${aiStatus?.provider ?? "openai"} · ${aiStatus?.model || "ready"})`
+                : "配置 AI 补全与自动纠错 (OpenCode Go / OpenAI / ACP)"
+            }
+            type="button"
+          >
+            <ActivityIcon icon="ai" />
+            <span className={`activity-ai-dot ${aiEnabled ? "is-online" : ""}`} />
+          </button>
+        ) : null}
         <button
-          aria-label={group.title}
-          className={`activity-button ${sidebarVisible && sidebarGroupId === group.id ? "is-active" : ""}`}
-          key={group.id}
-          onClick={() => {
-            setSidebarGroupId(group.id);
-            setActivePaneByGroup((current) =>
-              current[group.id]
-                ? current
-                : {
-                    ...current,
-                    [group.id]: groupedPanes[group.id]?.[0]?.paneId ?? ""
-                  }
-            );
-            setSidebarVisible((current) => (sidebarGroupId === group.id ? !current : true));
-          }}
-          title={group.title}
+          aria-label="Change Editor Theme"
+          className="activity-button"
+          onClick={() => openPalette("themes")}
+          title="切换编辑器主题 (Tokyo Night / Storm / Day)"
           type="button"
         >
-          <ActivityIcon icon={group.icon} />
+          <ActivityIcon icon="theme" />
         </button>
-      ))}
-      <button
-        aria-label="Command Palette"
-        className="activity-button bottom"
-        onClick={() => openPalette("commands")}
-        title="Command Palette"
-        type="button"
-      >
-        <ActivityIcon icon="command" />
-      </button>
+        <button
+          aria-label="Command Palette"
+          className="activity-button"
+          onClick={() => openPalette("commands")}
+          title="Command Palette"
+          type="button"
+        >
+          <ActivityIcon icon="command" />
+        </button>
+      </div>
     </div>
   );
 }
@@ -150,8 +195,8 @@ export function EditorTabBar({
           onClick={() => activateDocument(document.id)}
           type="button"
         >
-          <span>{document.title}</span>
-          {document.dirty ? <span className="dirty-dot">*</span> : null}
+          <span className="tab-title">{document.title}</span>
+          {document.dirty ? <span className="dirty-dot" title="Unsaved changes" /> : null}
           {document.kind !== "home" ? (
             <span
               className="tab-close"
@@ -165,8 +210,9 @@ export function EditorTabBar({
                 }
               }}
               role="presentation"
+              title="Close tab"
             >
-              x
+              ×
             </span>
           ) : null}
         </button>

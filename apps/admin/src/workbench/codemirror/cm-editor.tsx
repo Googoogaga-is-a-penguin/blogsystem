@@ -22,7 +22,9 @@ import {
   type EditorEngineServices,
   type WorkbenchEditorHandle
 } from "../editor-engine";
+import { createCmAiProofreadExtension } from "./cm-ai-proofread";
 import { createCmCompletionExtension } from "./cm-completion";
+import { cmImeGuardExtension, isCmImeActive } from "./cm-ime-guard";
 import {
   cancelAiGhostRequest,
   createCmAiInlineCompletionExtension
@@ -162,6 +164,7 @@ const baseExtensions: Extension[] = [
   }),
   createCmCompletionExtension(),
   cmOrderedListExtension,
+  cmImeGuardExtension,
   cmSnippetExtension,
   cmMathHighlight,
   cmLivePreview,
@@ -171,6 +174,7 @@ const baseExtensions: Extension[] = [
   // editors (embedded project editors) are detected and skipped there.
   cmScrollPastEnd,
   createCmAiInlineCompletionExtension(),
+  createCmAiProofreadExtension(),
   cmKeymap,
   bridgeUpdateListener,
   createCmBaseTheme(),
@@ -214,7 +218,11 @@ function handleViewUpdate(
       // rangeOffset order.
       changes.reverse();
       internals.emitContentChanged({ changes });
-      if (tr.isUserEvent("input.type")) {
+      if (
+        tr.isUserEvent("input.type") &&
+        !tr.isUserEvent("input.type.compose") &&
+        !isCmImeActive(update.view)
+      ) {
         internals.emitType(typedText);
       }
     }

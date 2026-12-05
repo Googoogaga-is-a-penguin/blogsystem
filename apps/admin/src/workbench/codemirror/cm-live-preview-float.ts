@@ -2,6 +2,7 @@ import type { Extension } from "@codemirror/state";
 import { EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 
 import { getWorkbenchLivePreviewContext } from "./cm-context";
+import { isCmImeActive, onCmImeSettled } from "./cm-ime-guard";
 import { getReadingMode } from "./cm-reading-mode";
 import {
   createBlockPreviewWidget,
@@ -475,6 +476,10 @@ export function getCmLivePreviewFloatExtension(): Extension {
       }
 
       private refreshMode(): void {
+        if (isCmImeActive(this.view)) {
+          onCmImeSettled(this.view, () => this.refreshMode());
+          return;
+        }
         const next = resolveLivePreviewLayoutMode(this.contentWidth()) === "float";
         if (next === this.floatMode) {
           return;
@@ -518,6 +523,10 @@ export function getCmLivePreviewFloatExtension(): Extension {
        */
       private relayout(): void {
         if (!this.floatMode || !this.view.dom.isConnected) {
+          return;
+        }
+        if (isCmImeActive(this.view)) {
+          onCmImeSettled(this.view, () => this.scheduleLayout());
           return;
         }
 

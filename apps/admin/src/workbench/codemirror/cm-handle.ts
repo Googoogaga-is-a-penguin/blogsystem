@@ -6,6 +6,8 @@ import {
 } from "@codemirror/autocomplete";
 import { EditorSelection, Text, Transaction, type ChangeSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { proofreadActiveParagraphCommand } from "./cm-ai-proofread";
+import { acceptAiGhostSuggestion, triggerAiGhostSuggestion } from "./cm-inline-completion";
 import {
   insertCmSnippet,
   isCmSnippetActive,
@@ -368,6 +370,15 @@ export function createCmEditorHandle(getView: () => EditorView | null): CmEditor
           break;
         case "jumpToPrevSnippetPlaceholder":
           prevCmSnippetField({ dispatch: view.dispatch, state: view.state });
+          break;
+        case "editor.action.inlineSuggest.trigger":
+          triggerAiGhostSuggestion(view);
+          break;
+        case "editor.action.inlineSuggest.commit":
+          acceptAiGhostSuggestion(view);
+          break;
+        case "ai.proofreadActiveParagraph":
+          proofreadActiveParagraphCommand(view);
           break;
         default:
           // Monaco-specific command ids (e.g. editor.action.copyLinesDownAction)

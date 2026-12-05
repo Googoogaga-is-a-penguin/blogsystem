@@ -167,3 +167,31 @@ test("normalizeAiCompletionConfig keeps well-typed optional fields", () => {
     temperature: 0.5
   });
 });
+
+test("normalizeAiCompletionConfig supports opencode-go and antigravity-acp fields", () => {
+  const goConfig = normalizeAiCompletionConfig({
+    enabled: true,
+    baseUrl: "https://opencode.ai/zen/go/v1",
+    model: "kimi-k3",
+    provider: "opencode-go",
+    wireFormat: "chat",
+    inlineCompletion: true,
+    autoProofread: true
+  });
+  assert.equal(goConfig.provider, "opencode-go");
+  assert.equal(goConfig.wireFormat, "chat");
+  assert.equal(goConfig.inlineCompletion, true);
+  assert.equal(goConfig.autoProofread, true);
+
+  const acpConfig = normalizeAiCompletionConfig({
+    enabled: true,
+    baseUrl: "",
+    model: "",
+    provider: "antigravity-acp",
+    acpCommand: "agy",
+    acpArgs: ["acp"]
+  });
+  assert.equal(acpConfig.provider, "antigravity-acp");
+  assert.equal(acpConfig.acpCommand, "agy");
+  assert.deepEqual(acpConfig.acpArgs, ["acp"]);
+});

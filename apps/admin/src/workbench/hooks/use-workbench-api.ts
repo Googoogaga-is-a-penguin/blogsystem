@@ -54,6 +54,7 @@ interface WorkbenchApiOptions {
   setPageError: Dispatch<SetStateAction<string | null>>;
   setPreviewVisible: Dispatch<SetStateAction<boolean>>;
   setPublishBusy: Dispatch<SetStateAction<boolean>>;
+  setAiSettingsOpen?: Dispatch<SetStateAction<boolean>>;
   setSidebarGroupId: Dispatch<SetStateAction<PaneGroupId>>;
   setSidebarVisible: Dispatch<SetStateAction<boolean>>;
   setTextInputDialog: Dispatch<SetStateAction<TextInputDialogState | null>>;
@@ -87,6 +88,7 @@ export function useWorkbenchApi({
   setPageError,
   setPreviewVisible,
   setPublishBusy,
+  setAiSettingsOpen,
   setSidebarGroupId,
   setSidebarVisible,
   setTextInputDialog,
@@ -198,8 +200,17 @@ export function useWorkbenchApi({
       }
       setSidebarVisible(true);
     },
+    proofreadActiveParagraph: () => {
+      editorRef.current?.trigger("keyboard", "ai.proofreadActiveParagraph", {});
+      editorRef.current?.focus();
+    },
+    showAiSettings: () => setAiSettingsOpen?.(true),
     showReopenWithEditor: () => openPalette("editors"),
     showThemePicker: () => openPalette("themes"),
+    triggerInlineCompletion: () => {
+      editorRef.current?.trigger("keyboard", "editor.action.inlineSuggest.trigger", {});
+      editorRef.current?.focus();
+    },
     startThemeGroupCreate: () => {
       setCommandQuery("");
       openPalette("themeGroupCreate");

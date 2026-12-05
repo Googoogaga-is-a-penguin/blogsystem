@@ -387,6 +387,28 @@ export function SidebarPaneContent({
             </span>
           ) : null}
         </div>
+        <div className="sidebar-section">
+          <strong>AI Assistant</strong>
+          <p className="body-muted">OpenCode Go · OpenAI · Antigravity ACP</p>
+          <div className="edit-actions">
+            <button
+              className="action-button ghost"
+              onClick={() => workbenchApi.showAiSettings?.()}
+              type="button"
+            >
+              Configure AI Connection
+            </button>
+            {isArticleDocument(activeDocument) ? (
+              <button
+                className="action-button accent"
+                onClick={() => workbenchApi.proofreadActiveParagraph?.()}
+                type="button"
+              >
+                Proofread Active Paragraph
+              </button>
+            ) : null}
+          </div>
+        </div>
       </div>
     );
   }

@@ -306,7 +306,6 @@ export function useEditorIntegration({
     }
     const allSnippets = [...normalizedConfig.markdownSnippets, ...normalizedConfig.latexSnippets];
     const domNode = editor.getDomNode();
-    const textarea = domNode?.querySelector<HTMLTextAreaElement>("textarea.inputarea");
     const getSnippetController = () => editor.getSnippetController();
     const clearFinishedSnippet = () => finishedSnippetEditors.delete(editor);
     const snippetContentDisposable = editor.onDidChangeModelContent(clearFinishedSnippet);
@@ -416,6 +415,9 @@ export function useEditorIntegration({
       return false;
     };
     const keydownListener = async (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || event.key === "Process") {
+        return;
+      }
       if (!editor.hasTextFocus() || !isArticleDocument(activeDocument)) {
         return;
       }
@@ -597,16 +599,12 @@ export function useEditorIntegration({
       }
     };
     domNode?.addEventListener("keydown", keydownListener, true);
-    domNode?.addEventListener("paste", pasteListener, true);
-    textarea?.addEventListener("paste", pasteListener, true);
     window.addEventListener("paste", pasteListener, true);
     return () => {
       typeDisposable.dispose();
       snippetContentDisposable.dispose();
       snippetCursorDisposable.dispose();
       domNode?.removeEventListener("keydown", keydownListener, true);
-      domNode?.removeEventListener("paste", pasteListener, true);
-      textarea?.removeEventListener("paste", pasteListener, true);
       window.removeEventListener("paste", pasteListener, true);
     };
   }, [activeDocument, editorReadyVersion, normalizedConfig, pluginRuntime, treePayload?.articles]);

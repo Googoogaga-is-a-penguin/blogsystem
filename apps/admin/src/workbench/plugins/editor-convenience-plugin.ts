@@ -78,6 +78,10 @@ export const editorConveniencePlugin: PluginDefinition = {
         if (!domNode) return;
 
         const keydownHandler = (event: KeyboardEvent) => {
+          if (event.isComposing || event.keyCode === 229) {
+            return;
+          }
+
           const model = editor.getModel();
           const selection = editor.getSelection();
           if (!model || !selection) return;
@@ -106,7 +110,6 @@ export const editorConveniencePlugin: PluginDefinition = {
             ));
             return;
           }
-
         };
 
         domNode.addEventListener("keydown", keydownHandler, true);

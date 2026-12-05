@@ -720,3 +720,321 @@ test("ai completion config endpoint exposes raw, value, and status", async () =>
     restoreEnv();
   }
 });
+
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import {
+  resetManagedAcpConnection,
+  setAcpSpawnFactoryForTests,
+  type AcpProcessLike
+} from "./acp-client.js";
+import {
+  parseProofreadIssuesFromModelOutput,
+  proofreadAiParagraph,
+  trimCompletionBoundaryOverlap
+} from "./ai-completion-service.js";
+
+test("completeAiInline supports OpenCode Go subscription endpoint, session header, and model prefix stripping", async () => {
+  const restoreEnv = clearAiCompletionEnv();
+  const configRoot = await setupConfigRoot();
+  await saveAiCompletionConfig(
+    configRoot,
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "https://api.openai.com/v1",
+      model: "opencode-go/kimi-k3",
+      apiKey: "oc-go-secret",
+      provider: "opencode-go"
+    })
+  );
+
+  let capturedUrl = "";
+  let capturedHeaders: Record<string, string> = {};
+  let capturedBody: Record<string, unknown> = {};
+
+  const restoreFetch = stubFetch(async (url, init) => {
+    capturedUrl = url;
+    capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+    capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: " + \\beta$" } }]
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  });
+
+  try {
+    const result = await completeAiInline(configRoot, {
+      prefix: "$\\alpha",
+      suffix: "$ and more",
+      language: "latex"
+    });
+    // Suffix already begins with `$`, so trailing `$` overlap is trimmed cleanly.
+    assert.equal(result.completion, " + \\beta");
+    assert.equal(capturedUrl, "https://opencode.ai/zen/go/v1/chat/completions");
+    assert.equal(capturedHeaders.Authorization, "Bearer oc-go-secret");
+    assert.match(capturedHeaders["x-opencode-session"] ?? "", /^blog-system-/);
+    assert.equal(capturedBody.model, "kimi-k3");
+  } finally {
+    restoreFetch();
+    restoreEnv();
+  }
+});
+
+test("completeAiInline supports OpenAI legacy /completions wireFormat", async () => {
+  const restoreEnv = clearAiCompletionEnv();
+  const configRoot = await setupConfigRoot();
+  await saveAiCompletionConfig(
+    configRoot,
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-3.5-turbo-instruct",
+      apiKey: "sk-openai",
+      provider: "openai",
+      wireFormat: "completions"
+    })
+  );
+
+  let capturedUrl = "";
+  let capturedBody: Record<string, unknown> = {};
+  const restoreFetch = stubFetch(async (url, init) => {
+    capturedUrl = url;
+    capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    return new Response(
+      JSON.stringify({
+        choices: [{ text: "world!" }]
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  });
+
+  try {
+    const result = await completeAiInline(configRoot, {
+      prefix: "Hello ",
+      suffix: "",
+      language: "markdown"
+    });
+    assert.equal(result.completion, "world!");
+    assert.equal(capturedUrl, "https://api.openai.com/v1/completions");
+    assert.equal(typeof capturedBody.prompt, "string");
+  } finally {
+    restoreFetch();
+    restoreEnv();
+  }
+});
+
+test("completeAiInline and proofreadAiParagraph support Antigravity ACP over JSON-RPC stdio", async () => {
+  const restoreEnv = clearAiCompletionEnv();
+  const configRoot = await setupConfigRoot();
+  await saveAiCompletionConfig(
+    configRoot,
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "",
+      model: "gemini-2.5-pro",
+      provider: "antigravity-acp",
+      acpCommand: "agy",
+      acpArgs: ["acp"]
+    })
+  );
+
+  const seenMethods: string[] = [];
+
+  setAcpSpawnFactoryForTests(() => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const emitter = new EventEmitter();
+    let killed = false;
+    let buf = "";
+
+    stdin.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx = buf.indexOf("\n");
+      while (idx >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        idx = buf.indexOf("\n");
+        if (!line) continue;
+        const msg = JSON.parse(line) as {
+          id?: number;
+          method?: string;
+          params?: Record<string, unknown>;
+        };
+        if (msg.method) {
+          seenMethods.push(msg.method);
+        }
+        if (msg.method === "initialize" && msg.id !== undefined) {
+          stdout.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: 1, agentCapabilities: {} }
+            })}\n`
+          );
+        } else if (msg.method === "session/new" && msg.id !== undefined) {
+          stdout.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { sessionId: "sess_test_1" }
+            })}\n`
+          );
+        } else if (msg.method === "session/set_model" && msg.id !== undefined) {
+          stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
+        } else if (msg.method === "session/prompt" && msg.id !== undefined) {
+          const promptBlocks = (msg.params?.prompt ?? []) as Array<{ text?: string }>;
+          const promptText = promptBlocks.map((b) => b.text ?? "").join("");
+          // Simulate an agent permission request first to ensure client responds without deadlock.
+          stdout.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: "perm_1",
+              method: "session/request_permission",
+              params: { sessionId: "sess_test_1" }
+            })}\n`
+          );
+          const replyText = promptText.includes("<target_paragraph>")
+            ? '{"issues":[{"original":"既使","replacement":"即使","reason":"错别字修正","severity":"error"}]}'
+            : "\\int_0^1 x^2 \\, dx";
+          stdout.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess_test_1",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: replyText }
+                }
+              }
+            })}\n`
+          );
+          stdout.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { stopReason: "end_turn" }
+            })}\n`
+          );
+        }
+      }
+    });
+
+    const proc: AcpProcessLike = {
+      stdin,
+      stdout,
+      stderr,
+      get killed() {
+        return killed;
+      },
+      kill() {
+        killed = true;
+        emitter.emit("exit", 0, null);
+        return true;
+      },
+      on(event, listener) {
+        emitter.on(event, listener as (...args: unknown[]) => void);
+        return proc;
+      }
+    };
+    return proc;
+  });
+
+  try {
+    const completion = await completeAiInline(configRoot, {
+      prefix: "Compute $",
+      suffix: "$",
+      language: "latex"
+    });
+    assert.equal(completion.completion, "\\int_0^1 x^2 \\, dx");
+    assert.ok(seenMethods.includes("initialize"));
+    assert.ok(seenMethods.includes("session/new"));
+    assert.ok(seenMethods.includes("session/prompt"));
+
+    const proofread = await proofreadAiParagraph(configRoot, {
+      paragraph: "既使在无穷维空间中，该收敛界依然成立。"
+    });
+    assert.equal(proofread.issues.length, 1);
+    assert.equal(proofread.issues[0].original, "既使");
+    assert.equal(proofread.issues[0].replacement, "即使");
+    assert.equal(proofread.issues[0].offsetFrom, 0);
+    assert.equal(proofread.issues[0].offsetTo, 2);
+  } finally {
+    resetManagedAcpConnection();
+    setAcpSpawnFactoryForTests(null);
+    restoreEnv();
+  }
+});
+
+test("parseProofreadIssuesFromModelOutput and /api/ai/proofread resolve exact offsets and filter hallucinations", async () => {
+  const restoreEnv = clearAiCompletionEnv();
+  try {
+    const paragraph = "这里有一个明显的错别字，而且公式 $\\alpa + 1$ 拼写有误。";
+    const parsed = parseProofreadIssuesFromModelOutput(
+      paragraph,
+      `<think>checking...</think>\n\`\`\`json
+{
+  "issues": [
+    { "original": "不存在的词", "replacement": "略", "reason": "幻觉词" },
+    { "original": "\\\\alpa", "replacement": "\\\\alpha", "reason": "LaTeX 希腊字母命令拼写错误", "severity": "error" }
+  ]
+}
+\`\`\``
+    );
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].original, "\\alpa");
+    assert.equal(parsed[0].replacement, "\\alpha");
+    assert.equal(paragraph.slice(parsed[0].offsetFrom, parsed[0].offsetTo), "\\alpa");
+
+    assert.equal(trimCompletionBoundaryOverlap("x + 1$", "$a = ", "$ text"), "x + 1");
+
+    const { agent, configRoot } = await setupTempApp();
+    await saveAiCompletionConfig(
+      configRoot,
+      JSON.stringify({
+        enabled: true,
+        baseUrl: "https://opencode.ai/zen/go/v1",
+        model: "glm-5.3-flash",
+        provider: "opencode-go",
+        apiKey: "go-key"
+      })
+    );
+
+    const restoreFetch = stubFetch(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  '{"issues":[{"original":"的地得误用","replacement":"正确用法","reason":"助词搭配不当","severity":"warning"}]}'
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    try {
+      const res = await agent
+        .post("/api/ai/proofread")
+        .send({ paragraph: "本段包含的地得误用现象。" })
+        .expect(200);
+      assert.equal(res.body.issues.length, 1);
+      assert.equal(res.body.issues[0].offsetFrom, 4);
+      assert.equal(res.body.issues[0].offsetTo, 9);
+
+      const testRes = await agent.post("/api/ai/test").send({}).expect(200);
+      assert.equal(testRes.body.ok, true);
+      assert.equal(testRes.body.provider, "opencode-go");
+    } finally {
+      restoreFetch();
+    }
+  } finally {
+    restoreEnv();
+  }
+});

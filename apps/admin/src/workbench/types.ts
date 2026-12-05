@@ -352,10 +352,13 @@ export interface WorkbenchApi {
   showError: (message: string | null) => void;
   showSidebarModule: (moduleId: PaneGroupId, paneId?: string) => void;
   showReopenWithEditor: () => void;
+  proofreadActiveParagraph?: () => void;
+  showAiSettings?: () => void;
   showThemePicker: () => void;
   startThemeGroupCreate: () => void;
   togglePreview: () => void;
   toggleSidebar: () => void;
+  triggerInlineCompletion?: () => void;
 }
 
 export interface EditorActionApi {

@@ -11,6 +11,11 @@ import {
   scanDocumentMathPairs,
   tokenizeLatexMathFragment
 } from "../../markdown-math-scanner";
+import {
+  cmImeComposingField,
+  cmImeCompositionSettled,
+  isCmImeActive
+} from "./cm-ime-guard";
 
 /**
  * LaTeX math highlighting for the CodeMirror "live" engine.
@@ -114,7 +119,21 @@ export const cmMathHighlight: Extension = ViewPlugin.fromClass(
     }
 
     update(update: ViewUpdate) {
-      if (update.docChanged || update.viewportChanged) {
+      const settledIme = update.transactions.some((tr) =>
+        tr.effects.some((effect) => effect.is(cmImeCompositionSettled))
+      );
+      const isComposing =
+        !settledIme &&
+        (isCmImeActive(update.view) ||
+          Boolean(update.state.field(cmImeComposingField, false)) ||
+          update.transactions.some((tr) => tr.isUserEvent("input.type.compose")));
+      if (isComposing) {
+        if (update.docChanged) {
+          this.decorations = this.decorations.map(update.changes);
+        }
+        return;
+      }
+      if (update.docChanged || update.viewportChanged || settledIme) {
         this.decorations = buildMathDecorations(update.view);
       }
     }

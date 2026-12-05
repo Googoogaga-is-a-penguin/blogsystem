@@ -3,7 +3,7 @@ import type { PluginDefinition } from "../types";
 export const commandPalettePlugin: PluginDefinition = {
   id: "command-palette",
   label: "Command Palette",
-  description: "Adds the command palette and JSON configuration entry points.",
+  description: "Adds the command palette, AI assistant controls, and JSON configuration entry points.",
   activate(context) {
     context.registerCommand({
       id: "workbench.showCommandPalette",
@@ -11,6 +11,30 @@ export const commandPalettePlugin: PluginDefinition = {
       keywords: ["command", "palette", "settings", "open"],
       handler(api) {
         api.showCommandPalette();
+      }
+    });
+    context.registerCommand({
+      id: "preferences.configureAiAssistant",
+      title: "Preferences: Configure AI Assistant (OpenCode Go / OpenAI / ACP)",
+      keywords: ["ai", "opencode", "openai", "antigravity", "acp", "completion", "proofread", "settings"],
+      handler(api) {
+        api.showAiSettings?.();
+      }
+    });
+    context.registerCommand({
+      id: "ai.proofreadActiveParagraph",
+      title: "AI: Proofread Current Paragraph",
+      keywords: ["ai", "proofread", "review", "fix", "纠错", "审查"],
+      handler(api) {
+        api.proofreadActiveParagraph?.();
+      }
+    });
+    context.registerCommand({
+      id: "ai.triggerInlineCompletion",
+      title: "AI: Trigger Inline Completion",
+      keywords: ["ai", "inline", "ghost", "tab", "completion", "补全"],
+      handler(api) {
+        api.triggerInlineCompletion?.();
       }
     });
     context.registerCommand({

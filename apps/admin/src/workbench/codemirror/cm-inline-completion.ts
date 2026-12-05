@@ -1,4 +1,4 @@
-import { StateEffect, StateField, type Extension } from "@codemirror/state";
+import { StateEffect, StateField, type Extension, type Transaction } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -9,32 +9,28 @@ import {
 
 import {
   buildAiCompletionRequestInput,
-  getAiCompletionStatusWithRetry,
+  isAiInlineCompletionEnabled,
   requestAiCompletionText
 } from "../../ai-inline-completion";
 import { positionAt } from "./cm-handle";
+import { isCmImeActive, onCmImeSettled } from "./cm-ime-guard";
 
 /**
- * AI inline completion ("ghost text") for the CodeMirror "live" engine,
- * using the shared request and status helpers in src/ai-inline-completion.ts.
+ * VS Code-style AI inline completion ("ghost text") for CodeMirror 6.
  *
- * Flow: after every document/selection change a 300ms debounce fires a
- * request (state-reference compared, so superseded schedules never hit the
- * network). A response is applied only when the document and caret are
- * untouched since the request. The suggestion lives in a StateField that any
- * doc/selection change auto-clears, and renders as an inline widget after
- * the caret (`.cm-ai-ghost`). Tab accepts (chained after nextSnippetField in
- * cm-keymap), Escape clears (lower priority than closing the completion
- * panel).
- *
- * The extension is only mounted on markdown editors (all CM instances are
- * markdown) and requests only fire while the AI completion status is
- * enabled — the same status gate used by the shared request path.
- *
- * No monaco imports: this module must stay loadable in Node test runs.
+ * Capabilities:
+ * - Debounced automatic trigger after typing/caret changes (320ms) plus an
+ *   instant manual trigger command (`triggerAiGhostSuggestion`).
+ * - Forward-typing prefix continuation: typing characters that match the start
+ *   of the active ghost suggestion advances the ghost inline with zero network
+ *   flicker; any non-matching edit or unrelated cursor move clears it.
+ * - Multi-line preview indicator (`+N lines · Tab`) without altering CM6's
+ *   vertical line height map.
+ * - Per-view `AbortController` to cancel superseded upstream requests, and
+ *   full IME composition guard so ghost dispatches never race Windows TSF.
  */
 
-const AI_GHOST_DEBOUNCE_MS = 300;
+const AI_GHOST_DEBOUNCE_MS = 320;
 
 export interface AiGhostSuggestion {
   from: number;
@@ -43,23 +39,58 @@ export interface AiGhostSuggestion {
 
 export const setAiGhostSuggestion = StateEffect.define<AiGhostSuggestion | null>();
 
-/**
- * Holds the current suggestion. Field order matters: the decoration field
- * below reads this field from `tr.state`, so it must be updated first (it is
- * listed first in the extension array).
- */
+function advanceSuggestionThroughTyping(
+  current: AiGhostSuggestion,
+  tr: Transaction
+): AiGhostSuggestion | null {
+  if (!tr.docChanged) {
+    return tr.selection ? null : current;
+  }
+  let changeCount = 0;
+  let fromA = 0;
+  let toA = 0;
+  let insertedText = "";
+  tr.changes.iterChanges((fA, tA, _fB, _tB, inserted) => {
+    changeCount += 1;
+    fromA = fA;
+    toA = tA;
+    insertedText = inserted.toString();
+  });
+
+  if (
+    changeCount !== 1 ||
+    fromA !== current.from ||
+    toA !== current.from ||
+    insertedText.length === 0 ||
+    !current.text.startsWith(insertedText)
+  ) {
+    return null;
+  }
+
+  const nextFrom = current.from + insertedText.length;
+  if (tr.selection && (!tr.selection.main.empty || tr.selection.main.head !== nextFrom)) {
+    return null;
+  }
+
+  const remaining = current.text.slice(insertedText.length);
+  return remaining.length > 0 ? { from: nextFrom, text: remaining } : null;
+}
+
 export const aiGhostSuggestionField = StateField.define<AiGhostSuggestion | null>({
   create: () => null,
   update(value, tr) {
+    let explicitlySet = false;
     for (const effect of tr.effects) {
       if (effect.is(setAiGhostSuggestion)) {
         value = effect.value;
+        explicitlySet = true;
       }
     }
-    // The suggestion was computed for one exact buffer+caret pair: any
-    // document change or explicit selection change invalidates it.
+    if (explicitlySet) {
+      return value;
+    }
     if (value && (tr.docChanged || tr.selection)) {
-      value = null;
+      return advanceSuggestionThroughTyping(value, tr);
     }
     return value;
   }
@@ -77,10 +108,21 @@ class AiGhostWidget extends WidgetType {
   override toDOM(): HTMLElement {
     const span = document.createElement("span");
     span.className = "cm-ai-ghost";
-    // Multi-line suggestions preview only the first line; accepting still
-    // inserts the full text.
-    const newlineIndex = this.text.indexOf("\n");
-    span.textContent = newlineIndex === -1 ? this.text : this.text.slice(0, newlineIndex);
+
+    const lines = this.text.split("\n");
+    const firstLine = document.createElement("span");
+    firstLine.className = "cm-ai-ghost-text";
+    firstLine.textContent = lines[0] ?? "";
+    span.appendChild(firstLine);
+
+    const extraLineCount = lines.length - 1;
+    if (extraLineCount > 0) {
+      const badge = document.createElement("span");
+      badge.className = "cm-ai-ghost-badge";
+      badge.textContent = `↵ +${extraLineCount} line${extraLineCount > 1 ? "s" : ""} · Tab`;
+      span.appendChild(badge);
+    }
+
     return span;
   }
 
@@ -106,22 +148,42 @@ const aiGhostDecorationField = StateField.define<DecorationSet>({
 });
 
 const aiGhostTimers = new WeakMap<EditorView, ReturnType<typeof setTimeout>>();
+const aiGhostAbortControllers = new WeakMap<EditorView, AbortController>();
 
 export function cancelAiGhostRequest(view: EditorView): void {
-  const pending = aiGhostTimers.get(view);
-  if (pending) {
-    clearTimeout(pending);
+  const pendingTimer = aiGhostTimers.get(view);
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
     aiGhostTimers.delete(view);
+  }
+  const controller = aiGhostAbortControllers.get(view);
+  if (controller) {
+    controller.abort();
+    aiGhostAbortControllers.delete(view);
   }
 }
 
-async function requestAiGhost(view: EditorView): Promise<void> {
-  if (!getAiCompletionStatusWithRetry()?.enabled) {
+async function requestAiGhost(view: EditorView, force = false): Promise<void> {
+  if (!force && !isAiInlineCompletionEnabled()) {
     return;
   }
+  if (isCmImeActive(view)) {
+    onCmImeSettled(view, () => {
+      void requestAiGhost(view, force);
+    });
+    return;
+  }
+
   const state = view.state;
   const { main } = state.selection;
   if (!main.empty) {
+    return;
+  }
+
+  // If a forward-continued ghost suggestion is already displayed at the caret,
+  // avoid redundant network chatter unless manually forced.
+  const existing = state.field(aiGhostSuggestionField, false);
+  if (!force && existing && existing.from === main.head && existing.text.length > 0) {
     return;
   }
 
@@ -134,17 +196,23 @@ async function requestAiGhost(view: EditorView): Promise<void> {
     position.lineNumber,
     position.column
   );
-  // Nothing before the caret (document start / blank line): there is no
-  // context worth completing, so skip the request entirely.
   if (input.prefix.trim().length === 0) {
     return;
   }
-  const completion = await requestAiCompletionText(input);
-  if (!completion) {
+
+  const controller = new AbortController();
+  aiGhostAbortControllers.set(view, controller);
+
+  const completion = await requestAiCompletionText(input, controller.signal);
+  if (aiGhostAbortControllers.get(view) === controller) {
+    aiGhostAbortControllers.delete(view);
+  }
+  if (!completion || controller.signal.aborted || !view.dom.isConnected) {
     return;
   }
-  // Stale guard: only apply when the buffer and caret are exactly as
-  // requested.
+  if (isCmImeActive(view)) {
+    return;
+  }
   if (view.state.doc !== doc || view.state.selection.main.head !== head) {
     return;
   }
@@ -156,14 +224,28 @@ const aiGhostRequestListener = EditorView.updateListener.of((update) => {
     return;
   }
   cancelAiGhostRequest(update.view);
+
+  if (
+    isCmImeActive(update.view) ||
+    update.transactions.some((tr) => tr.isUserEvent("input.type.compose"))
+  ) {
+    return;
+  }
+
+  // Only auto-trigger after actual document edits (like VS Code inlineSuggest),
+  // not when merely clicking around to read paragraphs.
+  if (!update.docChanged) {
+    return;
+  }
+
   const state = update.state;
   aiGhostTimers.set(
     update.view,
     setTimeout(() => {
       aiGhostTimers.delete(update.view);
-      // Superseded only when the buffer or caret actually moved; unrelated
-      // transactions (completion state, decoration refreshes) must not cancel
-      // the schedule — the request itself re-checks staleness before applying.
+      if (!update.view.dom.isConnected || isCmImeActive(update.view)) {
+        return;
+      }
       const current = update.view.state;
       if (current.doc !== state.doc || !current.selection.main.eq(state.selection.main)) {
         return;
@@ -175,8 +257,8 @@ const aiGhostRequestListener = EditorView.updateListener.of((update) => {
 
 /**
  * Accepts the active ghost suggestion, inserting the full suggestion text
- * (including lines hidden from the single-line preview). Returns false when
- * no ghost is active so the Tab chain can fall through.
+ * (including multi-line continuations). Returns false when no ghost is active
+ * so the Tab chain can fall through to snippets / list indent.
  */
 export const acceptAiGhostSuggestion: Command = (view) => {
   const suggestion = view.state.field(aiGhostSuggestionField, false);
@@ -186,7 +268,28 @@ export const acceptAiGhostSuggestion: Command = (view) => {
   view.dispatch({
     changes: { from: suggestion.from, insert: suggestion.text },
     effects: setAiGhostSuggestion.of(null),
-    selection: { anchor: suggestion.from + suggestion.text.length }
+    selection: { anchor: suggestion.from + suggestion.text.length },
+    userEvent: "input.complete"
+  });
+  return true;
+};
+
+/** Accepts only the next word/token of the active ghost suggestion (`Ctrl+Right` / partial accept). */
+export const acceptAiGhostNextWord: Command = (view) => {
+  const suggestion = view.state.field(aiGhostSuggestionField, false);
+  if (!suggestion || suggestion.text.length === 0) {
+    return false;
+  }
+  const match = /^(\s*\S+|\s+)/.exec(suggestion.text);
+  const chunk = match ? match[0] : suggestion.text;
+  const remaining = suggestion.text.slice(chunk.length);
+  view.dispatch({
+    changes: { from: suggestion.from, insert: chunk },
+    effects: setAiGhostSuggestion.of(
+      remaining.length > 0 ? { from: suggestion.from + chunk.length, text: remaining } : null
+    ),
+    selection: { anchor: suggestion.from + chunk.length },
+    userEvent: "input.complete"
   });
   return true;
 };
@@ -197,6 +300,13 @@ export const clearAiGhostSuggestion: Command = (view) => {
     return false;
   }
   view.dispatch({ effects: setAiGhostSuggestion.of(null) });
+  return true;
+};
+
+/** Manually requests an inline AI ghost suggestion at the current caret (`Alt+\`). */
+export const triggerAiGhostSuggestion: Command = (view) => {
+  cancelAiGhostRequest(view);
+  void requestAiGhost(view, true);
   return true;
 };
 

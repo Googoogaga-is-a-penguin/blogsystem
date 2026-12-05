@@ -1,6 +1,7 @@
 import type {
   AdminHomeConfig,
   AiCompletionConfig,
+  AiCompletionProvider,
   ArticleRecord,
   ArticleSummary,
   ContentTreeNode,
@@ -183,9 +184,28 @@ export interface AiCompletionConfigPayload {
   value: AiCompletionConfig;
   status: {
     enabled: boolean;
+    provider?: AiCompletionProvider;
     model: string;
     baseUrl: string;
   };
+}
+
+export interface AiProofreadIssue {
+  id: string;
+  original: string;
+  replacement: string;
+  reason: string;
+  severity: "error" | "warning" | "suggestion";
+  offsetFrom: number;
+  offsetTo: number;
+}
+
+export interface AiConnectionTestPayload {
+  ok: boolean;
+  provider: AiCompletionProvider;
+  model: string;
+  latencyMs: number;
+  message: string;
 }
 
 export interface ThemeGroupsPayload {
@@ -382,10 +402,30 @@ export const api = {
       body: JSON.stringify({ raw })
     });
   },
-  requestAiInlineCompletion(input: { prefix: string; suffix: string; language: "markdown" | "latex" }) {
+  requestAiInlineCompletion(
+    input: { prefix: string; suffix: string; language: "markdown" | "latex" },
+    options?: { signal?: AbortSignal }
+  ) {
     return request<{ completion: string }>("/api/ai/completion", {
       method: "POST",
-      body: JSON.stringify(input)
+      body: JSON.stringify(input),
+      signal: options?.signal
+    });
+  },
+  requestAiProofread(
+    input: { paragraph: string; contextBefore?: string; contextAfter?: string },
+    options?: { signal?: AbortSignal }
+  ) {
+    return request<{ issues: AiProofreadIssue[] }>("/api/ai/proofread", {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal: options?.signal
+    });
+  },
+  testAiConnection(raw?: string) {
+    return request<AiConnectionTestPayload>("/api/ai/test", {
+      method: "POST",
+      body: JSON.stringify(raw !== undefined ? { raw } : {})
     });
   },
   getMarkdownBlockConfig() {

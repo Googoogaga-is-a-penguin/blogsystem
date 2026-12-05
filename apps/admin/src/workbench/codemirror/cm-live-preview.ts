@@ -38,6 +38,12 @@ import {
   isInCursorRegion,
   readingModeRefresh
 } from "./cm-reading-mode";
+import {
+  cmImeComposingField,
+  cmImeCompositionSettled,
+  isCmImeActive,
+  onCmImeSettled
+} from "./cm-ime-guard";
 import { foldListItem, foldMarkdownParagraph } from "./cm-ordered-list";
 
 /**
@@ -1396,12 +1402,22 @@ export interface InlineMathBandAnchor {
 export function resolveInlineMathBandAnchor(
   doc: Text,
   formulaTo: number,
-  measuredWrapEnd: number
+  measuredWrapEnd: number,
+  lineFormulas?: ReadonlyArray<{ from: number; to: number }>
 ): InlineMathBandAnchor {
   const line = doc.lineAt(formulaTo);
-  return /^[ \t]*$/.test(doc.sliceString(formulaTo, line.to))
-    ? { anchor: formulaTo, side: 1 }
-    : { anchor: measuredWrapEnd, side: -1 };
+  if (/^[ \t]*$/.test(doc.sliceString(formulaTo, line.to))) {
+    return { anchor: formulaTo, side: 1 };
+  }
+  let safeWrapEnd = Math.max(formulaTo, Math.min(measuredWrapEnd, line.to));
+  if (lineFormulas) {
+    for (const other of lineFormulas) {
+      if (other.from < safeWrapEnd && safeWrapEnd < other.to) {
+        safeWrapEnd = Math.min(other.to, line.to);
+      }
+    }
+  }
+  return { anchor: safeWrapEnd, side: -1 };
 }
 
 /** Exported for headless tests. */
@@ -1575,6 +1591,10 @@ const inlineMathVisualMeasurePlugin = ViewPlugin.fromClass(
       if (!view.dom.isConnected) {
         return;
       }
+      if (isCmImeActive(view)) {
+        onCmImeSettled(view, () => this.scheduleMeasure());
+        return;
+      }
       view.requestMeasure({
         read: () => {
           const { state } = view;
@@ -1618,10 +1638,15 @@ const inlineMathVisualMeasurePlugin = ViewPlugin.fromClass(
               // with no band or a late (line-end) anchor every row in
               // between is uncontaminated, so it self-corrects.
               const line = state.doc.lineAt(formula.from);
-              wrapEnds.set(
-                formula.from,
-                findVisualRowWrapEnd(formula.from, line.to, coords.top, (pos) => view.coordsAtPos(pos)?.top ?? null)
+              const endProbePos = Math.max(formula.from, formula.to - 1);
+              const endCoords = view.coordsAtPos(endProbePos) ?? coords;
+              const rawWrapEnd = findVisualRowWrapEnd(
+                endProbePos,
+                line.to,
+                endCoords.top,
+                (pos) => view.coordsAtPos(pos)?.top ?? null
               );
+              wrapEnds.set(formula.from, Math.max(formula.to, rawWrapEnd));
             }
           }
           return { tops, wrapEnds };
@@ -1642,6 +1667,10 @@ const inlineMathVisualMeasurePlugin = ViewPlugin.fromClass(
         const view = this.view;
         const next = this.pending;
         if (!view.dom.isConnected || next === null) {
+          return;
+        }
+        if (isCmImeActive(view)) {
+          onCmImeSettled(view, () => this.deferDispatch());
           return;
         }
         const mapEquals = (a: ReadonlyMap<number, number>, b: ReadonlyMap<number, number>) =>
@@ -1960,7 +1989,13 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
       continue;
     }
     const line = state.doc.lineAt(lastFormula.to);
-    if (wrapEnd === line.to) {
+    let effectiveWrapEnd = Math.max(lastFormula.to, Math.min(wrapEnd, line.to));
+    for (const candidate of bandFormulas) {
+      if (candidate.from < effectiveWrapEnd && effectiveWrapEnd < candidate.to) {
+        effectiveWrapEnd = Math.min(candidate.to, line.to);
+      }
+    }
+    if (effectiveWrapEnd >= line.to) {
       // At an unwrapped line end, CM's native block-widget path keeps the
       // preview out of the caret/composition text boundary.
       decorations.push(
@@ -1975,7 +2010,12 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
       );
       continue;
     }
-    const { anchor, side } = resolveInlineMathBandAnchor(state.doc, lastFormula.to, wrapEnd);
+    const { anchor, side } = resolveInlineMathBandAnchor(
+      state.doc,
+      lastFormula.to,
+      effectiveWrapEnd,
+      bandFormulas
+    );
     decorations.push(
       Decoration.widget({
         widget: createInlineMathRowWidget(
@@ -2055,15 +2095,32 @@ export const livePreviewDecorationsField = StateField.define<LivePreviewDecorati
   },
   update(value, tr) {
     const salt = computeDecorationSalt();
-    const forced = tr.effects.some(
-      (effect) =>
-        effect.is(addFailedRenderHash) ||
-        effect.is(refreshLivePreview) ||
-        effect.is(setLivePreviewBelowKeys) ||
-        effect.is(setInlineMathVisualTops) ||
-        effect.is(setInlineMathWrapEnds) ||
-        effect.is(readingModeRefresh)
-    );
+    const settledIme = tr.effects.some((effect) => effect.is(cmImeCompositionSettled));
+    const forced =
+      settledIme ||
+      tr.effects.some(
+        (effect) =>
+          effect.is(addFailedRenderHash) ||
+          effect.is(refreshLivePreview) ||
+          effect.is(setLivePreviewBelowKeys) ||
+          effect.is(setInlineMathVisualTops) ||
+          effect.is(setInlineMathWrapEnds) ||
+          effect.is(readingModeRefresh)
+      );
+    // During active IME composition (Microsoft Pinyin / Windows TSF), map
+    // existing decorations monotonically through `tr.changes` instead of
+    // rebuilding widget keys or toggling read-mode replace/mark boundaries
+    // around the active DOM TextNode. Once `cmImeCompositionSettled` fires,
+    // `settledIme` triggers a clean full rebuild.
+    const isComposing =
+      !settledIme &&
+      (tr.isUserEvent("input.type.compose") || Boolean(tr.state.field(cmImeComposingField, false)));
+    if (isComposing) {
+      return {
+        decorations: tr.docChanged ? value.decorations.map(tr.changes) : value.decorations,
+        salt: value.salt
+      };
+    }
     // tr.selection: reading mode expands/collapses constructs as the cursor
     // moves (rebuilds are cheap — they map the WeakMap-cached document scan).
     if (!tr.docChanged && !tr.selection && !forced && salt === value.salt) {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  isAiThinkingLevel,
   matchesSnippetScope,
   normalizeAiCompletionConfig,
   parseJsoncConfig,
@@ -106,22 +107,30 @@ test("parseSnippetConfigValue rejects object snippets that are not objects", () 
   );
 });
 
-test("normalizeAiCompletionConfig fills defaults for missing fields", () => {
+test("normalizeAiCompletionConfig fills separate thinking level defaults and omits legacy temperature", () => {
   assert.deepEqual(normalizeAiCompletionConfig(undefined), {
     enabled: false,
     baseUrl: "https://api.openai.com/v1",
     model: "",
     maxTokens: 128,
-    temperature: 0.2
+    completionThinkingLevel: "none",
+    proofreadThinkingLevel: "medium"
   });
 
-  assert.deepEqual(normalizeAiCompletionConfig({ enabled: true, model: "demo" }), {
+  const withLegacyTemp = normalizeAiCompletionConfig({
+    enabled: true,
+    model: "demo",
+    temperature: 0.7
+  });
+  assert.deepEqual(withLegacyTemp, {
     enabled: true,
     baseUrl: "https://api.openai.com/v1",
     model: "demo",
     maxTokens: 128,
-    temperature: 0.2
+    completionThinkingLevel: "none",
+    proofreadThinkingLevel: "medium"
   });
+  assert.equal("temperature" in withLegacyTemp, false);
 });
 
 test("normalizeAiCompletionConfig drops fields with the wrong type", () => {
@@ -132,7 +141,8 @@ test("normalizeAiCompletionConfig drops fields with the wrong type", () => {
     apiKey: 7,
     provider: "gpt",
     maxTokens: "64",
-    temperature: "hot"
+    completionThinkingLevel: "ultra",
+    proofreadThinkingLevel: 3
   });
 
   assert.deepEqual(normalized, {
@@ -140,21 +150,27 @@ test("normalizeAiCompletionConfig drops fields with the wrong type", () => {
     baseUrl: "https://api.openai.com/v1",
     model: "",
     maxTokens: 128,
-    temperature: 0.2
+    completionThinkingLevel: "none",
+    proofreadThinkingLevel: "medium"
   });
   assert.equal("apiKey" in normalized, false);
   assert.equal("provider" in normalized, false);
 });
 
-test("normalizeAiCompletionConfig keeps well-typed optional fields", () => {
+test("normalizeAiCompletionConfig keeps well-typed optional fields and separate thinking levels", () => {
+  assert.equal(isAiThinkingLevel("none"), true);
+  assert.equal(isAiThinkingLevel("xhigh"), true);
+  assert.equal(isAiThinkingLevel("turbo"), false);
+
   const normalized = normalizeAiCompletionConfig({
     enabled: true,
     baseUrl: "https://llm.example.com/v1",
     model: "demo-model",
     apiKey: "sk-test",
-    provider: "anthropic",
+    provider: "openai",
     maxTokens: 32,
-    temperature: 0.5
+    completionThinkingLevel: "low",
+    proofreadThinkingLevel: "high"
   });
 
   assert.deepEqual(normalized, {
@@ -162,36 +178,44 @@ test("normalizeAiCompletionConfig keeps well-typed optional fields", () => {
     baseUrl: "https://llm.example.com/v1",
     model: "demo-model",
     apiKey: "sk-test",
-    provider: "anthropic",
+    provider: "openai",
     maxTokens: 32,
-    temperature: 0.5
+    completionThinkingLevel: "low",
+    proofreadThinkingLevel: "high"
   });
 });
 
-test("normalizeAiCompletionConfig supports opencode-go and antigravity-acp fields", () => {
+test("normalizeAiCompletionConfig supports opencode-go and antigravity-acp without apiKey", () => {
   const goConfig = normalizeAiCompletionConfig({
     enabled: true,
-    baseUrl: "https://opencode.ai/zen/go/v1",
-    model: "kimi-k3",
+    baseUrl: "https://opencode.ai/inference/go/openai/v1",
+    model: "glm-5.3-flash",
     provider: "opencode-go",
-    wireFormat: "chat",
     inlineCompletion: true,
-    autoProofread: true
+    autoProofread: true,
+    completionThinkingLevel: "none",
+    proofreadThinkingLevel: "high"
   });
   assert.equal(goConfig.provider, "opencode-go");
-  assert.equal(goConfig.wireFormat, "chat");
   assert.equal(goConfig.inlineCompletion, true);
   assert.equal(goConfig.autoProofread, true);
+  assert.equal(goConfig.completionThinkingLevel, "none");
+  assert.equal(goConfig.proofreadThinkingLevel, "high");
+  assert.equal("apiKey" in goConfig, false);
 
   const acpConfig = normalizeAiCompletionConfig({
     enabled: true,
     baseUrl: "",
-    model: "",
+    model: "gemini-2.5-pro",
     provider: "antigravity-acp",
     acpCommand: "agy",
-    acpArgs: ["acp"]
+    acpArgs: ["acp"],
+    completionThinkingLevel: "low",
+    proofreadThinkingLevel: "xhigh"
   });
   assert.equal(acpConfig.provider, "antigravity-acp");
   assert.equal(acpConfig.acpCommand, "agy");
   assert.deepEqual(acpConfig.acpArgs, ["acp"]);
+  assert.equal(acpConfig.completionThinkingLevel, "low");
+  assert.equal(acpConfig.proofreadThinkingLevel, "xhigh");
 });

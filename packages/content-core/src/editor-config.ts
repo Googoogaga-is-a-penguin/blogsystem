@@ -89,6 +89,10 @@ export const AI_OPENAI_WIRE_FORMAT_VALUES = ["chat", "completions", "responses"]
 
 export type AiOpenAiWireFormat = (typeof AI_OPENAI_WIRE_FORMAT_VALUES)[number];
 
+export const AI_THINKING_LEVEL_VALUES = ["none", "low", "medium", "high", "xhigh"] as const;
+
+export type AiThinkingLevel = (typeof AI_THINKING_LEVEL_VALUES)[number];
+
 export interface AiCompletionConfig {
   enabled: boolean;
   baseUrl: string;
@@ -101,7 +105,8 @@ export interface AiCompletionConfig {
   acpCommand?: string;
   acpArgs?: string[];
   maxTokens?: number;
-  temperature?: number;
+  completionThinkingLevel?: AiThinkingLevel;
+  proofreadThinkingLevel?: AiThinkingLevel;
 }
 
 export function isAiCompletionProvider(value: unknown): value is AiCompletionProvider {
@@ -115,6 +120,16 @@ export function isAiCompletionProvider(value: unknown): value is AiCompletionPro
 
 export function isAiOpenAiWireFormat(value: unknown): value is AiOpenAiWireFormat {
   return value === "chat" || value === "completions" || value === "responses";
+}
+
+export function isAiThinkingLevel(value: unknown): value is AiThinkingLevel {
+  return (
+    value === "none" ||
+    value === "low" ||
+    value === "medium" ||
+    value === "high" ||
+    value === "xhigh"
+  );
 }
 
 export const aiCompletionConfigSchema = {
@@ -142,7 +157,14 @@ export const aiCompletionConfigSchema = {
       items: { type: "string" }
     },
     maxTokens: { type: "number" },
-    temperature: { type: "number" }
+    completionThinkingLevel: {
+      type: "string",
+      enum: ["none", "low", "medium", "high", "xhigh"]
+    },
+    proofreadThinkingLevel: {
+      type: "string",
+      enum: ["none", "low", "medium", "high", "xhigh"]
+    }
   }
 } as const;
 
@@ -157,7 +179,8 @@ export function normalizeAiCompletionConfig(value: unknown): AiCompletionConfig 
     baseUrl: "https://api.openai.com/v1",
     model: "",
     maxTokens: 128,
-    temperature: 0.2
+    completionThinkingLevel: "none",
+    proofreadThinkingLevel: "medium"
   };
 
   if (typeof source.enabled === "boolean") {
@@ -204,8 +227,12 @@ export function normalizeAiCompletionConfig(value: unknown): AiCompletionConfig 
     normalized.maxTokens = source.maxTokens;
   }
 
-  if (typeof source.temperature === "number" && Number.isFinite(source.temperature)) {
-    normalized.temperature = source.temperature;
+  if (isAiThinkingLevel(source.completionThinkingLevel)) {
+    normalized.completionThinkingLevel = source.completionThinkingLevel;
+  }
+
+  if (isAiThinkingLevel(source.proofreadThinkingLevel)) {
+    normalized.proofreadThinkingLevel = source.proofreadThinkingLevel;
   }
 
   return normalized;
@@ -293,9 +320,11 @@ export function parseSnippetConfigValue(value: unknown): {
 
     value.forEach((snippet, index) => {
       const name =
-        snippet && typeof snippet === "object" && typeof (snippet as { name?: unknown }).name === "string"
+        snippet && typeof snippet !== "object" && typeof (snippet as { name?: unknown }).name === "string"
           ? (snippet as { name: string }).name
-          : "";
+          : snippet && typeof snippet === "object" && typeof (snippet as { name?: unknown }).name === "string"
+            ? (snippet as { name: string }).name
+            : "";
       const label = name ? `Snippet "${name}"` : `Snippet at index ${index}`;
       const error = collectInvalidSnippetError(snippet, label);
 

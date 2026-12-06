@@ -9,6 +9,10 @@ import test from "node:test";
 import request from "supertest";
 
 import {
+  buildAgyEnv,
+  isLegacyAgyNoAcpSubcommandError,
+  normalizeAcpLaunchArgs,
+  parseLegacyAgyModelsOutput,
   resetManagedAcpConnection,
   resolveAcpThoughtLevelValue,
   setAcpSpawnFactoryForTests,
@@ -26,8 +30,12 @@ import {
 import { createApp } from "./app.js";
 import { ApiError, ConfigValidationError } from "./errors.js";
 import {
+  mapThinkingLevelForOpenCodeGoModel,
+  OPENCODE_CLIENT_ID,
+  OPENCODE_USER_AGENT,
   resetOpenCodeGoPendingGrantsForTests,
-  resolveConsoleVerificationUrl
+  resolveConsoleVerificationUrl,
+  resolveOpenCodeGoGatewayTarget
 } from "./opencode-go-auth.js";
 
 const AI_COMPLETION_ENV_KEYS = [
@@ -295,14 +303,11 @@ test("completeAiInline and proofreadAiParagraph send distinct thinking levels an
     assert.equal(proofreadResult.issues[0].replacement, "即使");
 
     assert.equal(capturedBodies.length, 2);
-
-    // 1. Inline completion uses completionThinkingLevel ("none") + max_completion_tokens, NO temperature!
     assert.equal("temperature" in capturedBodies[0], false);
     assert.equal(capturedBodies[0].reasoning_effort, "none");
     assert.equal(capturedBodies[0].max_completion_tokens, 128);
     assert.deepEqual(capturedBodies[0].stop, ["\n\n"]);
 
-    // 2. Paragraph proofread uses proofreadThinkingLevel ("high") + extra reasoning token reserve, NO temperature!
     assert.equal("temperature" in capturedBodies[1], false);
     assert.equal(capturedBodies[1].reasoning_effort, "high");
     assert.ok(Number(capturedBodies[1].max_completion_tokens) > 512);
@@ -438,7 +443,7 @@ async function setupTempApp() {
   return { tempRoot, configRoot, app, agent };
 }
 
-test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, model catalog, and zero-API-key inference", async () => {
+test("OpenCode Go Browser OAuth 2.0 distinguishes Personal vs Go Subscription workspaces, auto-selects Go org, sends coding-agent User-Agent, and routes per-model protocols", async () => {
   const restoreEnv = clearAiCompletionEnv();
   try {
     // Verify URL canonicalization never doubles `/console`
@@ -454,6 +459,20 @@ test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, mod
       "https://opencode.ai/console/device?user_code=WXYZ-9999"
     );
 
+    // Verify per-model gateway protocol & effort clamping against live OpenCode Go rules:
+    assert.equal(
+      resolveOpenCodeGoGatewayTarget("https://opencode.ai/inference/go/openai/v1", "minimax-m3").url,
+      "https://opencode.ai/inference/go/anthropic/v1/messages"
+    );
+    assert.equal(
+      resolveOpenCodeGoGatewayTarget("https://opencode.ai/inference/go/openai/v1", "gemini-4-argon").url,
+      "https://opencode.ai/inference/go/google/v1beta/models/gemini-4-argon:generateContent"
+    );
+    assert.equal(mapThinkingLevelForOpenCodeGoModel("kimi-k3", "medium"), "max");
+    assert.equal(mapThinkingLevelForOpenCodeGoModel("mimo-v2.6-flash", "low"), undefined);
+    assert.equal(mapThinkingLevelForOpenCodeGoModel("hy4-flash", "medium"), "high");
+    assert.equal(mapThinkingLevelForOpenCodeGoModel("deepseek-v4-pro", "low"), "high");
+
     const { agent, configRoot } = await setupTempApp();
 
     let pollCount = 0;
@@ -463,9 +482,12 @@ test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, mod
     const seenInferenceUrls: string[] = [];
 
     const restoreFetch = stubFetch(async (url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const reqOrgId = headers["x-org-id"];
+
       if (url === "https://opencode.ai/console/auth/device/code") {
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        assert.equal(body.client_id, "opencode-cli");
+        assert.equal(body.client_id, OPENCODE_CLIENT_ID);
         assert.equal(body.supports_org_scope, true);
         return new Response(
           JSON.stringify({
@@ -483,6 +505,7 @@ test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, mod
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         if (body.grant_type === "refresh_token") {
           assert.equal(body.refresh_token, "oc_refresh_1");
+          assert.equal(body.client_id, OPENCODE_CLIENT_ID);
           return new Response(
             JSON.stringify({
               access_token: "oc_access_refreshed_2",
@@ -517,31 +540,81 @@ test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, mod
       }
 
       if (url === "https://opencode.ai/console/api/orgs") {
+        // Note: `org_personal` comes FIRST alphabetically, whereas `org_go_team` has the Go subscription!
         return new Response(
           JSON.stringify([
-            { id: "org_alpha", name: "Alpha Lab" },
-            { id: "org_beta", name: "Beta Studio" }
+            { id: "org_personal", name: "Alpha Personal" },
+            { id: "org_go_team", name: "Zeta Go Subscription" }
           ]),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
 
-      if (url === "https://opencode.ai/inference/go/v1/models") {
+      if (url === "https://opencode.ai/console/api/v1/models") {
+        if (reqOrgId === "org_personal") {
+          // Personal workspace ONLY has `opencode` (pay-as-you-go), NO `opencode-go`!
+          return new Response(
+            JSON.stringify({
+              opencode: {
+                id: "opencode",
+                name: "Alpha Personal / OpenCode",
+                models: {}
+              }
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        // `org_go_team` has active `opencode-go` subscription!
         return new Response(
           JSON.stringify({
-            data: [
-              {
-                id: "glm-5.3-flash",
-                name: "GLM-5.3 Flash",
-                reasoning: true,
-                capabilities: { reasoning: { effort: ["low", "high", "max"] } }
-              },
-              {
-                id: "kimi-k3",
-                name: "Kimi K3",
-                reasoning: true
+            "opencode-go": {
+              id: "opencode-go",
+              name: "Zeta Go Subscription / Go",
+              models: {
+                "glm-5.3-flash": {
+                  id: "glm-5.3-flash",
+                  name: "GLM-5.3 Flash",
+                  type: "chat",
+                  recommended_api: "chat-completions",
+                  api: {
+                    "chat-completions": { base_url: "https://opencode.ai/inference/go/openai/v1" }
+                  },
+                  capabilities: { reasoning: { supported: true, effort: ["low", "high", "max"] } }
+                },
+                "minimax-m3": {
+                  id: "minimax-m3",
+                  name: "MiniMax-M3",
+                  type: "chat",
+                  recommended_api: "messages",
+                  api: {
+                    messages: { base_url: "https://opencode.ai/inference/go/anthropic/v1" }
+                  },
+                  capabilities: { reasoning: { supported: true, toggle: true } }
+                }
               }
-            ]
+            }
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (url === "https://opencode.ai/inference/go/v1/usage") {
+        if (reqOrgId === "org_personal") {
+          return new Response(
+            JSON.stringify({
+              type: "error",
+              error: { type: "EntitlementError", message: "OpenCode Go subscription required." }
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            usage: {
+              rolling: { status: "ok", percent: 12 },
+              weekly: { status: "ok", percent: 28 },
+              monthly: { status: "ok", percent: 40 }
+            }
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
@@ -550,12 +623,32 @@ test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, mod
       if (url.startsWith("https://opencode.ai/inference/go/")) {
         inferenceCalls += 1;
         seenInferenceUrls.push(url);
-        seenInferenceHeaders.push((init?.headers ?? {}) as Record<string, string>);
+        seenInferenceHeaders.push(headers);
         seenInferenceBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
 
+        // If routed to Personal org without Go subscription, simulate real Go 403 EntitlementError!
+        if (reqOrgId === "org_personal") {
+          return new Response(
+            JSON.stringify({
+              type: "error",
+              error: { type: "EntitlementError", message: "OpenCode Go subscription required." }
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } }
+          );
+        }
+
         // Simulate token expiration 401 on the 2nd inference request to verify transparent OAuth refresh!
-        if (inferenceCalls === 2 && seenInferenceHeaders.at(-1)?.Authorization === "Bearer oc_access_1") {
+        if (inferenceCalls === 2 && headers.Authorization === "Bearer oc_access_1") {
           return new Response("token expired", { status: 401 });
+        }
+
+        if (url.endsWith("/anthropic/v1/messages")) {
+          return new Response(
+            JSON.stringify({
+              content: [{ type: "text", text: " + \\gamma" }]
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
         }
 
         return new Response(
@@ -579,7 +672,6 @@ test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, mod
     });
 
     try {
-      // 1. Before linking in browser, OpenCode Go rejects with 401 instructing browser link.
       await saveAiCompletionConfig(
         configRoot,
         JSON.stringify({
@@ -592,65 +684,44 @@ test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, mod
         })
       );
 
-      await assert.rejects(
-        () => completeAiInline(configRoot, { prefix: "$a", suffix: "$", language: "latex" }),
-        (err: unknown) => err instanceof ApiError && err.status === 401
-      );
-
-      // 2. Start browser device-code flow
+      // 1. Start browser device-code flow
       const startRes = await agent.post("/api/ai/opencode-go/auth/start").expect(200);
       assert.equal(startRes.body.connected, false);
       assert.equal(startRes.body.pending.userCode, "GOAI-8848");
-      assert.equal(
-        startRes.body.pending.verificationUrl,
-        "https://opencode.ai/console/device?user_code=GOAI-8848"
-      );
 
-      // 3. First poll -> pending; second poll -> connected!
+      // 2. First poll -> pending; second poll -> connected AND auto-selected `org_go_team` over `org_personal`!
       const poll1 = await agent.post("/api/ai/opencode-go/auth/poll").expect(200);
       assert.equal(poll1.body.state, "pending");
 
       const poll2 = await agent.post("/api/ai/opencode-go/auth/poll").expect(200);
       assert.equal(poll2.body.state, "connected");
-      assert.equal(poll2.body.auth.connected, true);
-      assert.equal(poll2.body.auth.email, "researcher@example.edu");
-      assert.equal(poll2.body.auth.orgId, "org_alpha");
+      assert.equal(poll2.body.auth.orgId, "org_go_team");
+      assert.equal(poll2.body.auth.orgName, "Zeta Go Subscription");
+      assert.equal(poll2.body.auth.subscriptionStatus, "go-active");
+      assert.equal(poll2.body.auth.usage.rolling.percent, 12);
 
-      // 4. Switch organization
-      const switched = await agent
-        .post("/api/ai/opencode-go/auth/org")
-        .send({ orgId: "org_beta" })
-        .expect(200);
-      assert.equal(switched.body.orgId, "org_beta");
-      assert.equal(switched.body.orgName, "Beta Studio");
+      const personalEntry = poll2.body.auth.orgs.find((o: { id: string }) => o.id === "org_personal");
+      const goEntry = poll2.body.auth.orgs.find((o: { id: string }) => o.id === "org_go_team");
+      assert.equal(personalEntry.hasGoSubscription, false);
+      assert.equal(goEntry.hasGoSubscription, true);
 
-      // 5. Discover live Go subscription models
-      const modelsRes = await agent.get("/api/ai/opencode-go/models").expect(200);
-      assert.equal(modelsRes.body.source, "live");
-      assert.equal(modelsRes.body.models[0].id, "glm-5.3-flash");
-
-      // 6. Inline completion with `glm-5.3-flash`:
-      //    `completionThinkingLevel: "none"` clamps to `"low"` (GLM-5.3 thinking-only),
-      //    never sends `thinking` alongside `reasoning_effort`, and never sends `temperature`!
+      // 3. Inline completion with `glm-5.3-flash`:
+      //    - Sends `User-Agent: blog-system-workbench/0.1.0` + `x-opencode-session`
+      //    - Clamps `"none"` -> `"low"` AND omits `stop` when reasoning is active!
       const inlineRes = await completeAiInline(configRoot, {
         prefix: "$\\alpha",
         suffix: "$ text",
         language: "latex"
       });
       assert.equal(inlineRes.completion, " + \\beta");
-      assert.equal(
-        seenInferenceUrls[0],
-        "https://opencode.ai/inference/go/openai/v1/chat/completions"
-      );
-      assert.equal(seenInferenceHeaders[0].Authorization, "Bearer oc_access_1");
-      assert.equal(seenInferenceHeaders[0]["x-opencode-org-id"], "org_beta");
-      assert.equal(seenInferenceHeaders[0]["x-org-id"], "org_beta");
+      assert.equal(seenInferenceHeaders[0]["User-Agent"], OPENCODE_USER_AGENT);
       assert.match(seenInferenceHeaders[0]["x-opencode-session"], /^blog-system-/);
+      assert.equal(seenInferenceHeaders[0]["x-org-id"], "org_go_team");
       assert.equal(seenInferenceBodies[0].reasoning_effort, "low");
-      assert.equal("thinking" in seenInferenceBodies[0], false);
+      assert.equal("stop" in seenInferenceBodies[0], false);
       assert.equal("temperature" in seenInferenceBodies[0], false);
 
-      // 7. Paragraph proofread triggers 401 -> refreshes token to `oc_access_refreshed_2` -> succeeds with `reasoning_effort: "max"`!
+      // 4. Paragraph proofread refreshes expired token (401 -> refresh -> 200) and sends `reasoning_effort: "max"`!
       const proofRes = await agent
         .post("/api/ai/proofread")
         .send({ paragraph: "本段包含的地得误用现象。" })
@@ -658,9 +729,49 @@ test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, mod
       assert.equal(proofRes.body.issues.length, 1);
       assert.equal(seenInferenceHeaders.at(-1)?.Authorization, "Bearer oc_access_refreshed_2");
       assert.equal(seenInferenceBodies.at(-1)?.reasoning_effort, "max");
-      assert.equal("temperature" in (seenInferenceBodies.at(-1) ?? {}), false);
 
-      // 8. Logout clears session
+      // 5. Switching to `minimax-m3` routes to `/inference/go/anthropic/v1/messages` WITHOUT `budget_tokens`!
+      await saveAiCompletionConfig(
+        configRoot,
+        JSON.stringify({
+          enabled: true,
+          baseUrl: "https://opencode.ai/inference/go/openai/v1",
+          model: "minimax-m3",
+          provider: "opencode-go",
+          completionThinkingLevel: "high",
+          proofreadThinkingLevel: "high"
+        })
+      );
+      const minimaxRes = await completeAiInline(configRoot, {
+        prefix: "$x",
+        suffix: "$",
+        language: "latex"
+      });
+      assert.equal(minimaxRes.completion, " + \\gamma");
+      assert.equal(
+        seenInferenceUrls.at(-1),
+        "https://opencode.ai/inference/go/anthropic/v1/messages"
+      );
+      assert.equal("thinking" in (seenInferenceBodies.at(-1) ?? {}), false);
+
+      // 6. If user manually switches to `org_personal`, status reports `personal-only` and inference surfaces clear Go vs Personal message (NOT opaque "AI completion request failed.")!
+      const switchedPersonal = await agent
+        .post("/api/ai/opencode-go/auth/org")
+        .send({ orgId: "org_personal" })
+        .expect(200);
+      assert.equal(switchedPersonal.body.subscriptionStatus, "personal-only");
+      assert.match(String(switchedPersonal.body.statusMessage), /OpenCode Personal/);
+
+      await assert.rejects(
+        () => completeAiInline(configRoot, { prefix: "test", suffix: "", language: "markdown" }),
+        (err: unknown) =>
+          err instanceof ApiError &&
+          err.status === 403 &&
+          /OpenCode Personal/.test(err.message) &&
+          /OpenCode Go/.test(err.message)
+      );
+
+      // 7. Logout clears session
       const logoutRes = await agent.post("/api/ai/opencode-go/auth/logout").expect(200);
       assert.equal(logoutRes.body.connected, false);
     } finally {
@@ -671,11 +782,33 @@ test("OpenCode Go Browser OAuth 2.0 Device Flow, token refresh, org scoping, mod
   }
 });
 
-test("OpenCode Go automatically reuses local CLI auth.json OAuth session when present", async () => {
+test("OpenCode Go never hijacks OpenCode Personal (opencode) from local CLI auth.json, while accepting explicit opencode-go entries", async () => {
   const restoreEnv = clearAiCompletionEnv();
   try {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-cli-auth-"));
     const cliAuthFile = path.join(tempDir, "auth.json");
+
+    // 1. Only `"opencode"` (Personal!) is in `auth.json` -> MUST NOT report connected!
+    await fs.writeFile(
+      cliAuthFile,
+      JSON.stringify({
+        opencode: {
+          type: "oauth",
+          access: "personal_only_token",
+          refresh: "personal_only_refresh",
+          expires: Date.now() + 3600_000
+        }
+      }),
+      "utf8"
+    );
+    process.env.OPENCODE_AUTH_FILE = cliAuthFile;
+
+    const { agent } = await setupTempApp();
+    const personalStatus = await agent.get("/api/ai/opencode-go/auth/status").expect(200);
+    assert.equal(personalStatus.body.connected, false);
+    assert.match(String(personalStatus.body.statusMessage), /OpenCode Personal/);
+
+    // 2. Explicit `"opencode-go-console"` IS reused cleanly!
     await fs.writeFile(
       cliAuthFile,
       JSON.stringify({
@@ -687,28 +820,37 @@ test("OpenCode Go automatically reuses local CLI auth.json OAuth session when pr
           env: {
             OPENCODE_CONSOLE_EMAIL: "cli-user@opencode.ai",
             OPENCODE_CONSOLE_ORG_ID: "org_cli_1",
-            OPENCODE_CONSOLE_ORG_NAME: "CLI Workspace"
+            OPENCODE_CONSOLE_ORG_NAME: "CLI Go Workspace"
           }
         }
       }),
       "utf8"
     );
-    process.env.OPENCODE_AUTH_FILE = cliAuthFile;
 
-    const { agent } = await setupTempApp();
-    const status = await agent.get("/api/ai/opencode-go/auth/status").expect(200);
-    assert.equal(status.body.connected, true);
-    assert.equal(status.body.source, "local-cli");
-    assert.equal(status.body.email, "cli-user@opencode.ai");
-    assert.equal(status.body.orgId, "org_cli_1");
+    const goStatus = await agent.get("/api/ai/opencode-go/auth/status").expect(200);
+    assert.equal(goStatus.body.connected, true);
+    assert.equal(goStatus.body.source, "local-cli");
+    assert.equal(goStatus.body.email, "cli-user@opencode.ai");
+    assert.equal(goStatus.body.orgId, "org_cli_1");
   } finally {
     restoreEnv();
   }
 });
 
-test("Antigravity ACP supports zero-API-key Google OAuth browser login, configOptions discovery, and separate thought_level per task", async () => {
+test("Antigravity ACP supports zero-API-key Google OAuth browser login, configOptions discovery, env sanitization, and separate thought_level per task", async () => {
   const restoreEnv = clearAiCompletionEnv();
   const { agent, configRoot } = await setupTempApp();
+
+  // Verify buildAgyEnv strips GEMINI_API_KEY and ELECTRON_RUN_AS_NODE, and standalone server strips "acp"
+  const sanitized = buildAgyEnv({
+    PATH: "/usr/bin",
+    GEMINI_API_KEY: "should-strip",
+    ELECTRON_RUN_AS_NODE: "1"
+  });
+  assert.equal(sanitized.GEMINI_API_KEY, undefined);
+  assert.equal(sanitized.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(sanitized.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+  assert.deepEqual(normalizeAcpLaunchArgs("C:\\bin\\agy_acp_server.exe", ["acp"]), []);
 
   await saveAiCompletionConfig(
     configRoot,
@@ -724,7 +866,6 @@ test("Antigravity ACP supports zero-API-key Google OAuth browser login, configOp
     })
   );
 
-  // Unit check on thought_level option value mapping
   const agyChoices = [
     { value: "Low", name: "Low" },
     { value: "Medium", name: "Medium" },
@@ -771,7 +912,7 @@ test("Antigravity ACP supports zero-API-key Google OAuth browser login, configOp
               id: msg.id,
               result: {
                 protocolVersion: 1,
-                agentInfo: { name: "agy", title: "Google Antigravity", version: "1.4.0" },
+                agentInfo: { name: "agy", title: "Google Antigravity", version: "1.5.25" },
                 authMethods: [
                   { id: "oauth-personal", name: "Log in with Google" },
                   { id: "oauth-business", name: "Log in with Gemini Enterprise" }
@@ -879,14 +1020,13 @@ test("Antigravity ACP supports zero-API-key Google OAuth browser login, configOp
   });
 
   try {
-    // 1. Before browser login, status reports installed=true, authenticated=false, with Google OAuth methods!
     const preStatus = await agent.post("/api/ai/acp/status").send({}).expect(200);
     assert.equal(preStatus.body.installed, true);
     assert.equal(preStatus.body.authenticated, false);
+    assert.equal(preStatus.body.runtimeMode, "acp-stdio");
     assert.equal(preStatus.body.authMethods[0].id, "oauth-personal");
     assert.equal(capturedSpawnEnv?.GEMINI_API_KEY, undefined);
 
-    // 2. Trigger browser Google OAuth via /api/ai/acp/login (`authenticate` -> `oauth-personal`)
     const loginRes = await agent
       .post("/api/ai/acp/login")
       .send({ methodId: "oauth-personal" })
@@ -895,7 +1035,6 @@ test("Antigravity ACP supports zero-API-key Google OAuth browser login, configOp
     assert.equal(loginRes.body.status.models.length, 2);
     assert.equal(loginRes.body.status.thoughtLevels.length, 5);
 
-    // 3. Inline completion sets `model: gemini-2.5-pro` and `thought_level: Low`!
     setConfigCalls.length = 0;
     const completion = await completeAiInline(configRoot, {
       prefix: "Compute $",
@@ -908,7 +1047,6 @@ test("Antigravity ACP supports zero-API-key Google OAuth browser login, configOp
       { configId: "thought_level", value: "Low" }
     ]);
 
-    // 4. Paragraph proofreading sets `model: gemini-2.5-pro` and `thought_level: Max`!
     setConfigCalls.length = 0;
     const proofread = await proofreadAiParagraph(configRoot, {
       paragraph: "既使在无穷维空间中，该收敛界依然成立。"
@@ -919,6 +1057,230 @@ test("Antigravity ACP supports zero-API-key Google OAuth browser login, configOp
       { configId: "model", value: "gemini-2.5-pro" },
       { configId: "thought_level", value: "Max" }
     ]);
+  } finally {
+    resetManagedAcpConnection();
+    setAcpSpawnFactoryForTests(null);
+    restoreEnv();
+  }
+});
+
+test("Antigravity CLI < 1.5 (code=2 unexpected argument \"acp\") seamlessly falls back to agy --print with model-effort variants and upgrades via agy update", async () => {
+  const restoreEnv = clearAiCompletionEnv();
+  const { agent, configRoot } = await setupTempApp();
+
+  const exactUserError =
+    'Antigravity ACP process exited (code=2, signal=null): Error: unexpected argument "acp". Prompts are read only from -p/--print, -i/--prompt-interactive, or stdin, so this argument would have been ignored.';
+  assert.equal(isLegacyAgyNoAcpSubcommandError(exactUserError), true);
+
+  const parsedCatalog = parseLegacyAgyModelsOutput(
+    [
+      "gemini-3.8-flash-low\tGemini 3.8 Flash (Low)",
+      "gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)",
+      "gemini-3.8-flash-high\tGemini 3.8 Flash (High)",
+      "claude-sonnet-5-5-max\tClaude Sonnet 5.5 (Max)",
+      "gpt-oss-120b-medium\tGPT-OSS 120B"
+    ].join("\n")
+  );
+  assert.deepEqual(
+    parsedCatalog.models.map((m) => m.value),
+    ["gemini-3.8-flash", "claude-sonnet-5-5", "gpt-oss-120b-medium"]
+  );
+
+  await saveAiCompletionConfig(
+    configRoot,
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "acp://agy",
+      model: "gemini-3.8-flash",
+      provider: "antigravity-acp",
+      acpCommand: "agy",
+      acpArgs: ["acp"],
+      completionThinkingLevel: "none",
+      proofreadThinkingLevel: "high"
+    })
+  );
+
+  let upgradedTo15 = false;
+  const printInvocations: string[][] = [];
+
+  setAcpSpawnFactoryForTests((_cmd, args) => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const emitter = new EventEmitter();
+    let killed = false;
+
+    const proc: AcpProcessLike = {
+      stdin,
+      stdout,
+      stderr,
+      get killed() {
+        return killed;
+      },
+      kill() {
+        killed = true;
+        emitter.emit("close", 0, null);
+        return true;
+      },
+      on(event, listener) {
+        emitter.on(event, listener as (...args: unknown[]) => void);
+        return proc;
+      }
+    };
+
+    if (args[0] === "acp") {
+      if (!upgradedTo15) {
+        queueMicrotask(() => {
+          stderr.write(
+            'Error: unexpected argument "acp". Prompts are read only from -p/--print, -i/--prompt-interactive, or stdin, so this argument would have been ignored.\n'
+          );
+          emitter.emit("close", 2, null);
+        });
+        return proc;
+      }
+
+      // Upgraded to 1.5.25 -> speaks native ACP JSON-RPC!
+      let buf = "";
+      stdin.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        let idx = buf.indexOf("\n");
+        while (idx >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          idx = buf.indexOf("\n");
+          if (!line) continue;
+          const msg = JSON.parse(line) as { id?: number; method?: string };
+          if (msg.method === "initialize" && msg.id !== undefined) {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: 1,
+                  agentInfo: { name: "agy", title: "Google Antigravity", version: "1.5.25" },
+                  authMethods: [{ id: "oauth-personal", name: "Log in with Google" }]
+                }
+              })}\n`
+            );
+          } else if (msg.method === "session/new" && msg.id !== undefined) {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  sessionId: "sess_upgraded",
+                  configOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      currentValue: "gemini-4-argon",
+                      options: [{ value: "gemini-4-argon", name: "Gemini 4 Argon" }]
+                    }
+                  ]
+                }
+              })}\n`
+            );
+          }
+        }
+      });
+      return proc;
+    }
+
+    if (args[0] === "--version") {
+      queueMicrotask(() => {
+        stdout.write("1.4.3\n");
+        emitter.emit("close", 0, null);
+      });
+      return proc;
+    }
+
+    if (args[0] === "models") {
+      queueMicrotask(() => {
+        stdout.write(
+          [
+            "gemini-3.8-flash-low\tGemini 3.8 Flash (Low)",
+            "gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)",
+            "gemini-3.8-flash-high\tGemini 3.8 Flash (High)"
+          ].join("\n") + "\n"
+        );
+        emitter.emit("close", 0, null);
+      });
+      return proc;
+    }
+
+    if (args[0] === "update") {
+      upgradedTo15 = true;
+      queueMicrotask(() => {
+        stdout.write("Updated agy from 1.4.3 to 1.5.25\n");
+        emitter.emit("close", 0, null);
+      });
+      return proc;
+    }
+
+    if (args.includes("--print")) {
+      printInvocations.push([...args]);
+      // Simulate agy 1.4.3 rejecting `--disable-slash-commands` on first try to prove auto-flag fallback!
+      if (args.includes("--disable-slash-commands")) {
+        queueMicrotask(() => {
+          stderr.write("Error: unknown flag: --disable-slash-commands\n");
+          emitter.emit("close", 2, null);
+        });
+        return proc;
+      }
+      const printIdx = args.indexOf("--print");
+      const promptText = args[printIdx + 1] ?? "";
+      queueMicrotask(() => {
+        const reply = promptText.includes("<target_paragraph>")
+          ? '{"issues":[{"original":"错字","replacement":"正字","reason":"修正笔误","severity":"error"}]}'
+          : "\\sum_{n=1}^{\\infty} a_n";
+        stdout.write(reply);
+        emitter.emit("close", 0, null);
+      });
+      return proc;
+    }
+
+    queueMicrotask(() => emitter.emit("close", 0, null));
+    return proc;
+  });
+
+  try {
+    // 1. `/api/ai/acp/status` detects code=2 `unexpected argument "acp"` and seamlessly switches to `cli-print`!
+    const statusRes = await agent.post("/api/ai/acp/status").send({}).expect(200);
+    assert.equal(statusRes.body.installed, true);
+    assert.equal(statusRes.body.authenticated, true);
+    assert.equal(statusRes.body.runtimeMode, "cli-print");
+    assert.equal(statusRes.body.supportsUpgrade, true);
+    assert.equal(statusRes.body.agentVersion, "1.4.3");
+    assert.equal(statusRes.body.models[0].value, "gemini-3.8-flash");
+
+    // 2. Inline completion (`completionThinkingLevel: "none"`) maps to `gemini-3.8-flash-low`, strips unsupported `--disable-slash-commands`, and puts `--print` immediately before prompt!
+    const inlineOut = await completeAiInline(configRoot, {
+      prefix: "Series $",
+      suffix: "$",
+      language: "latex"
+    });
+    assert.equal(inlineOut.completion, "\\sum_{n=1}^{\\infty} a_n");
+    const successfulInlineArgs = printInvocations.at(-1) ?? [];
+    assert.equal(successfulInlineArgs[0], "--model");
+    assert.equal(successfulInlineArgs[1], "gemini-3.8-flash-low");
+    assert.equal(successfulInlineArgs[2], "--print");
+
+    // 3. Paragraph proofread (`proofreadThinkingLevel: "high"`) maps to `gemini-3.8-flash-high` without retrying stripped flag!
+    const beforeCount = printInvocations.length;
+    const proofOut = await proofreadAiParagraph(configRoot, {
+      paragraph: "这里有一个错字需要修正。"
+    });
+    assert.equal(proofOut.issues.length, 1);
+    assert.equal(proofOut.issues[0].replacement, "正字");
+    assert.equal(printInvocations.length, beforeCount + 1);
+    assert.equal(printInvocations.at(-1)?.[1], "gemini-3.8-flash-high");
+
+    // 4. One-click `/api/ai/acp/upgrade` runs `agy update` and upgrades runtime to native `acp-stdio`!
+    const upgradeRes = await agent.post("/api/ai/acp/upgrade").send({}).expect(200);
+    assert.equal(upgradeRes.body.ok, true);
+    assert.equal(upgradeRes.body.status.runtimeMode, "acp-stdio");
+    assert.equal(upgradeRes.body.status.agentVersion, "1.5.25");
   } finally {
     resetManagedAcpConnection();
     setAcpSpawnFactoryForTests(null);

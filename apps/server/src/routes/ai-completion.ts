@@ -8,7 +8,8 @@ import {
   resolveAiCompletionStatus,
   saveAiCompletionConfig,
   testAiConnection,
-  triggerAntigravityAcpLogin
+  triggerAntigravityAcpLogin,
+  triggerAntigravityAcpUpgrade
 } from "../ai-completion-service.js";
 import {
   getOpenCodeGoAuthStatus,
@@ -165,7 +166,7 @@ export function createAiCompletionRouter(deps: AiCompletionRouterDeps) {
     }
   });
 
-  // --- Antigravity ACP Browser Google OAuth & Session Discovery ---
+  // --- Antigravity ACP / CLI Headless Print Compatibility & Upgrade ---
 
   router.post("/api/ai/acp/status", async (req, res, next) => {
     try {
@@ -222,6 +223,35 @@ export function createAiCompletionRouter(deps: AiCompletionRouterDeps) {
         await triggerAntigravityAcpLogin(
           deps.configRoot,
           { methodId, acpCommand, acpArgs },
+          { workspaceRoot: deps.workspaceRoot }
+        )
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/api/ai/acp/upgrade", async (req, res, next) => {
+    try {
+      const { acpCommand, acpArgs } = (req.body ?? {}) as {
+        acpCommand?: unknown;
+        acpArgs?: unknown;
+      };
+      if (acpCommand !== undefined && typeof acpCommand !== "string") {
+        res.status(400).json({ error: "acpCommand must be a string when provided." });
+        return;
+      }
+      if (
+        acpArgs !== undefined &&
+        (!Array.isArray(acpArgs) || !acpArgs.every((item) => typeof item === "string"))
+      ) {
+        res.status(400).json({ error: "acpArgs must be an array of strings when provided." });
+        return;
+      }
+      res.json(
+        await triggerAntigravityAcpUpgrade(
+          deps.configRoot,
+          { acpCommand, acpArgs },
           { workspaceRoot: deps.workspaceRoot }
         )
       );

@@ -1,18 +1,25 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import fsSync from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 
 import { getErrorMessage, type AiThinkingLevel } from "@blog-system/content-core";
 
 /**
- * Agent Client Protocol (ACP v1) JSON-RPC 2.0 client over stdio.
+ * Google Antigravity Agent Client (`acp-stdio` + automatic `cli-print` compatibility fallback).
  *
- * Connects to Google Antigravity CLI (`agy acp` or `$AGY_BIN acp`) with ZERO API keys:
- *   1. `initialize` (protocolVersion: 1, discovers `agentInfo` and `authMethods` such as `oauth-personal`)
- *   2. Browser Google OAuth login via ACP `authenticate({ methodId: "oauth-personal" })` or `agy acp --login`
- *   3. `session/new` (workspace cwd, mcpServers: [], reads `configOptions` for `Model` and `Thinking level`)
- *   4. `session/set_config_option` (`model` + `thought_level`: Low / Medium / High / Extra / Max)
- *   5. `session/prompt` + streamed `session/update` (`agent_message_chunk`)
- *   6. `session/cancel` on abort/timeout
+ * Supports all real-world Antigravity installations with ZERO API keys:
+ * 1. Modern Antigravity CLI (`agy >= 1.5.0`):
+ *    Runs `agy acp` over JSON-RPC 2.0 stdio (`initialize`, `authenticate`, `session/new`,
+ *    `session/set_config_option` for `model` and `thought_level`, `session/prompt`).
+ * 2. Standalone ACP Registry Server (`agy_acp_server` / `agy_acp_server.exe` / `.par`):
+ *    Automatically strips `"acp"` positional subcommand and speaks JSON-RPC 2.0 stdio directly.
+ * 3. Pre-1.5 Antigravity CLI (`agy 1.3.x / 1.4.x` without `acp` subcommand, which exits code=2
+ *    with `Error: unexpected argument "acp". Prompts are read only from -p/--print...`):
+ *    Automatically detects legacy CLI on first probe, discovers models via `agy models`, maps
+ *    per-task `thinkingLevel` onto `<model>-<effort>` variants / `--effort`, executes headless
+ *    prompts via `agy --model <id> --print "<prompt>"`, and offers one-click `agy update`.
  */
 
 export interface AcpProcessEventMap {
@@ -60,9 +67,14 @@ export interface AcpSessionConfigOption {
   options: AcpConfigOptionChoice[];
 }
 
+export type AntigravityRuntimeMode = "acp-stdio" | "cli-print";
+
 export interface AcpStatusResult {
   installed: boolean;
   authenticated: boolean;
+  runtimeMode?: AntigravityRuntimeMode;
+  supportsUpgrade?: boolean;
+  resolvedBinary?: string;
   agentName?: string;
   agentVersion?: string;
   authMethods: AcpAuthMethod[];
@@ -78,6 +90,13 @@ export interface AcpLoginResult {
   authenticated: boolean;
   methodId: string;
   authUrl?: string;
+  status: AcpStatusResult;
+  message: string;
+}
+
+export interface AcpUpgradeResult {
+  ok: boolean;
+  output: string;
   status: AcpStatusResult;
   message: string;
 }
@@ -128,6 +147,15 @@ interface AcpInitializeMetadata {
   authMethods: AcpAuthMethod[];
 }
 
+interface LegacyCliCatalogCache {
+  version: string;
+  models: AcpConfigOptionChoice[];
+  thoughtLevels: AcpConfigOptionChoice[];
+  variantsByBaseModel: Map<string, Map<string, string>>;
+  allRawModelIds: Set<string>;
+  authenticated: boolean;
+}
+
 export class AcpClientError extends Error {
   constructor(
     message: string,
@@ -138,28 +166,189 @@ export class AcpClientError extends Error {
   }
 }
 
-let activeSpawnFactory: AcpSpawnFactory = (command, args, options) => {
+const STRIPPED_AGY_ENV_KEYS_LOWER = new Set([
+  "gemini_api_key",
+  "google_api_key",
+  "gemini_home",
+  "electron_run_as_node",
+  "chrome_crashpad_pipe_name",
+  "agy_cli_disable_auto_update",
+  "pythonunbuffered"
+]);
+
+/**
+ * Builds a clean subprocess environment for `agy` so stray `GEMINI_API_KEY` or
+ * Electron's `ELECTRON_RUN_AS_NODE` never hijack Google OAuth or break binary launch.
+ */
+export function buildAgyEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (STRIPPED_AGY_ENV_KEYS_LOWER.has(key.toLowerCase())) {
+      continue;
+    }
+    env[key] = value;
+  }
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
+  env.PYTHONUNBUFFERED = "1";
+  return env;
+}
+
+/** Scrubs OAuth tokens, API keys, and query secrets from `agy` stderr before logging or UI display. */
+export function redactAgyStderr(text: string): string {
+  return text
+    .replace(/(https:\/\/accounts\.google\.com(?:\/[^\s"'?]*)?)\?[^\s"']+/gi, "$1?[REDACTED]")
+    .replace(/\bBearer\s+[^\s"'`]+/gi, "Bearer [REDACTED]")
+    .replace(/ya29\.[0-9A-Za-z._-]+/g, "[REDACTED]")
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED]")
+    .replace(
+      /\b(access_token|refresh_token|id_token|client_secret|api_key|key)=[^&\s"']+/gi,
+      "$1=[REDACTED]"
+    );
+}
+
+/** Strips terminal ANSI escape codes from CLI stdout/stderr. */
+function stripAnsi(text: string): string {
+  const ansiPattern = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+  return text.replace(ansiPattern, "").replace(/\r\n/g, "\n");
+}
+
+/**
+ * Detects the exact CLI parser error emitted by pre-1.5 `agy` binaries that do not
+ * yet have the `acp` subcommand:
+ * `Error: unexpected argument "acp". Prompts are read only from -p/--print, -i/--prompt-interactive, or stdin...`
+ */
+export function isLegacyAgyNoAcpSubcommandError(message: string): boolean {
+  return (
+    /unexpected argument ["']?acp["']?/i.test(message) ||
+    /Prompts are read only from -p\/--print/i.test(message) ||
+    /unknown (?:command|subcommand) ["']?acp["']?/i.test(message)
+  );
+}
+
+function isStandaloneAcpServerBinary(commandPath: string): boolean {
+  const base = (commandPath.trim().split(/[/\\]/).pop() ?? "").toLowerCase();
+  return base.startsWith("agy_acp_server");
+}
+
+function isExecutableFileSync(candidate: string, platform: NodeJS.Platform): boolean {
+  try {
+    const stat = fsSync.statSync(candidate);
+    if (!stat.isFile()) {
+      return false;
+    }
+    if (platform !== "win32" && process.platform !== "win32") {
+      fsSync.accessSync(candidate, fsSync.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  if (env[key] !== undefined) {
+    return env[key];
+  }
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && v !== undefined) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves `"agy"` across Windows (`%LOCALAPPDATA%\agy\bin\agy.exe`, `~/.local/bin/agy.exe`,
+ * `PATH` `.exe` before `.cmd` IDE shims) and Unix (`~/.local/bin/agy`, `PATH`).
+ * Custom commands or paths are returned unchanged if not `"agy"`.
+ */
+export function resolveAntigravityExecutable(
+  configuredCommand: string,
+  options?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string }
+): string {
+  const trimmed = configuredCommand.trim() || "agy";
+  if (customTestSpawnFactory) {
+    return trimmed;
+  }
+
+  // Keep explicit paths or non-default binary names as configured.
+  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.toLowerCase() !== "agy") {
+    return trimmed;
+  }
+
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
+  const home = options?.home ?? os.homedir();
+  const pathRaw = getEnvCaseInsensitive(env, "PATH") ?? "";
+  const sep = platform === "win32" ? ";" : path.delimiter;
+  const pathDirs = pathRaw
+    .split(sep)
+    .map((part) => part.trim().replace(/^"(.*)"$/, "$1"))
+    .filter((part) => part.length > 0);
+
+  const candidates: string[] = [];
+  if (platform === "win32") {
+    const localAppData =
+      getEnvCaseInsensitive(env, "LOCALAPPDATA") || path.join(home, "AppData", "Local");
+    candidates.push(path.join(localAppData, "agy", "bin", "agy.exe"));
+    candidates.push(path.join(home, ".local", "bin", "agy.exe"));
+    for (const dir of pathDirs) {
+      candidates.push(path.join(dir, "agy.exe"));
+    }
+    for (const dir of pathDirs) {
+      candidates.push(path.join(dir, "agy.cmd"));
+      candidates.push(path.join(dir, "agy.bat"));
+    }
+  } else {
+    candidates.push(path.join(home, ".local", "bin", "agy"));
+    for (const dir of pathDirs) {
+      candidates.push(path.join(dir, "agy"));
+    }
+  }
+
+  const resolved = candidates.find((candidate) => isExecutableFileSync(candidate, platform));
+  return resolved ?? trimmed;
+}
+
+/** Normalizes ACP launch args (e.g. removes `"acp"` for standalone `agy_acp_server` binaries). */
+export function normalizeAcpLaunchArgs(resolvedCommand: string, configuredArgs: string[]): string[] {
+  if (isStandaloneAcpServerBinary(resolvedCommand)) {
+    const filtered = configuredArgs.filter((arg) => arg.trim().toLowerCase() !== "acp");
+    return filtered;
+  }
+  return configuredArgs.length > 0 ? configuredArgs : ["acp"];
+}
+
+const defaultSpawnFactory: AcpSpawnFactory = (command, args, options) => {
+  const isWinCmdShim =
+    process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command.trim());
   return spawn(command, args, {
     cwd: options.cwd,
     env: options.env,
     stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true
+    windowsHide: true,
+    ...(isWinCmdShim ? { shell: true } : {})
   }) as ChildProcessWithoutNullStreams;
 };
 
+let customTestSpawnFactory: AcpSpawnFactory | null = null;
+let activeSpawnFactory: AcpSpawnFactory = defaultSpawnFactory;
+
+const legacyPrintModeBinaries = new Set<string>();
+const legacyCatalogByBinary = new Map<string, LegacyCliCatalogCache>();
+const unsupportedPrintFlagsByBinary = new Map<string, Set<string>>();
+
 /** Test hook to inject a fake in-memory stdio ACP agent without spawning an external binary. */
 export function setAcpSpawnFactoryForTests(factory: AcpSpawnFactory | null): void {
-  if (factory) {
-    activeSpawnFactory = factory;
-    return;
-  }
-  activeSpawnFactory = (command, args, options) =>
-    spawn(command, args, {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true
-    }) as ChildProcessWithoutNullStreams;
+  customTestSpawnFactory = factory;
+  activeSpawnFactory = factory ?? defaultSpawnFactory;
+  legacyPrintModeBinaries.clear();
+  legacyCatalogByBinary.clear();
+  unsupportedPrintFlagsByBinary.clear();
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -219,7 +408,6 @@ function flattenConfigOptionChoices(rawOptions: unknown): AcpConfigOptionChoice[
     if (!isObject(entry)) {
       continue;
     }
-    // Grouped option list: `{ group: string, options: [...] }`
     if (Array.isArray(entry.options)) {
       choices.push(...flattenConfigOptionChoices(entry.options));
       continue;
@@ -314,7 +502,11 @@ function findThoughtLevelConfigOption(
     options.find((opt) => opt.category === "thought_level") ??
     options.find((opt) => {
       const lowered = opt.id.toLowerCase();
-      return lowered === "thought_level" || lowered === "thinking_level" || lowered === "reasoning_effort";
+      return (
+        lowered === "thought_level" ||
+        lowered === "thinking_level" ||
+        lowered === "reasoning_effort"
+      );
     }) ??
     options.find((opt) => opt.name.toLowerCase().includes("thinking"))
   );
@@ -323,7 +515,7 @@ function findThoughtLevelConfigOption(
 /**
  * Resolves our normalized `AiThinkingLevel` (`none | low | medium | high | xhigh`)
  * onto the exact option value advertised by an ACP agent's `thought_level` config
- * option (e.g. Antigravity ACP advertises `Low`, `Medium`, `High`, `Extra`, `Max`).
+ * option (e.g. Antigravity ACP advertises `low`/`Low`, `medium`/`Medium`, `high`/`High`, `xhigh`/`Extra`, `max`/`Max`).
  */
 export function resolveAcpThoughtLevelValue(
   level: AiThinkingLevel,
@@ -334,7 +526,7 @@ export function resolveAcpThoughtLevelValue(
     low: ["low", "minimal", "none"],
     medium: ["medium", "med", "low", "high"],
     high: ["high", "extra", "max", "medium"],
-    xhigh: ["xhigh", "max", "extra", "high"]
+    xhigh: ["max", "xhigh", "extra", "high"]
   };
 
   if (choices.length > 0) {
@@ -350,7 +542,6 @@ export function resolveAcpThoughtLevelValue(
     return choices[0].value;
   }
 
-  // Default Antigravity ACP option labels when choices list is omitted.
   switch (level) {
     case "none":
     case "low":
@@ -377,7 +568,9 @@ function resolveModelChoiceValue(
     return exact.value;
   }
   const caseInsensitive = choices.find(
-    (c) => c.value.toLowerCase() === trimmed.toLowerCase() || c.name.toLowerCase() === trimmed.toLowerCase()
+    (c) =>
+      c.value.toLowerCase() === trimmed.toLowerCase() ||
+      c.name.toLowerCase() === trimmed.toLowerCase()
   );
   return caseInsensitive ? caseInsensitive.value : trimmed;
 }
@@ -387,9 +580,453 @@ function extractFirstHttpUrl(text: string): string | undefined {
   return match?.[0];
 }
 
+// --- One-shot helper runner for CLI inspection, legacy `--print` fallback, and `agy update` ---
+
+async function runCliSubprocess(options: {
+  command: string;
+  args: string[];
+  cwd: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  if (options.signal?.aborted) {
+    throw new AcpClientError("Antigravity CLI request aborted.");
+  }
+
+  const proc = activeSpawnFactory(options.command, options.args, {
+    cwd: options.cwd,
+    env: buildAgyEnv(process.env)
+  });
+
+  // Close stdin immediately so non-interactive CLI subcommands (`--version`, `models`, `--print`) never block waiting on stdin EOF!
+  try {
+    proc.stdin.end();
+  } catch {
+    // ignore
+  }
+
+  let stdout = "";
+  let stderr = "";
+  proc.stdout.setEncoding("utf8");
+  proc.stderr.setEncoding("utf8");
+
+  proc.stdout.on("data", (chunk: string | Buffer) => {
+    stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+  });
+  proc.stderr.on("data", (chunk: string | Buffer) => {
+    stderr = (stderr + (typeof chunk === "string" ? chunk : chunk.toString("utf8"))).slice(-8192);
+  });
+
+  return await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+    (resolve, reject) => {
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+        fn();
+      };
+
+      const onAbort = () => {
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+        finish(() => reject(new AcpClientError("Antigravity CLI request aborted.")));
+      };
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      const timer = setTimeout(() => {
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+        finish(() =>
+          reject(new AcpClientError(`Antigravity CLI timed out after ${options.timeoutMs}ms.`))
+        );
+      }, options.timeoutMs);
+
+      proc.on("error", (error) => {
+        finish(() => reject(error));
+      });
+      proc.on("close", (code) => {
+        finish(() =>
+          resolve({
+            code,
+            stdout: stripAnsi(stdout),
+            stderr: redactAgyStderr(stripAnsi(stderr))
+          })
+        );
+      });
+      proc.on("exit", (code) => {
+        // Fallback if `close` doesn't fire on synthetic test streams
+        setTimeout(() => {
+          finish(() =>
+            resolve({
+              code,
+              stdout: stripAnsi(stdout),
+              stderr: redactAgyStderr(stripAnsi(stderr))
+            })
+          );
+        }, 50).unref?.();
+      });
+    }
+  );
+}
+
+const PRINT_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const;
+const PRINT_EFFORT_SUFFIXES = PRINT_EFFORT_ORDER.flatMap((effort) => [
+  { suffix: `-${effort}-effort`, effort },
+  { suffix: `-${effort}`, effort }
+]).sort((a, b) => b.suffix.length - a.suffix.length);
+
+/**
+ * Parses `agy models` stdout (`id\tname` or `id  name` per line) into deduplicated
+ * base model families + effort variant lookup map.
+ */
+export function parseLegacyAgyModelsOutput(stdout: string): {
+  models: AcpConfigOptionChoice[];
+  thoughtLevels: AcpConfigOptionChoice[];
+  variantsByBaseModel: Map<string, Map<string, string>>;
+  allRawModelIds: Set<string>;
+} {
+  const models: AcpConfigOptionChoice[] = [];
+  const seenBaseIds = new Set<string>();
+  const seenEfforts = new Set<string>();
+  const variantsByBaseModel = new Map<string, Map<string, string>>();
+  const allRawModelIds = new Set<string>();
+
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || /^[-=]+$/.test(line) || /^(?:model|id|available models)\b/i.test(line)) {
+      continue;
+    }
+    const tabParts = line.split("\t").map((s) => s.trim()).filter(Boolean);
+    const spaceMatch = /^([a-z0-9][a-z0-9._-]*)(?:\s+(.*))?$/i.exec(line);
+    const rawId = tabParts[0] ?? spaceMatch?.[1] ?? "";
+    if (!rawId || !/^[a-z0-9][a-z0-9._-]*$/i.test(rawId)) {
+      continue;
+    }
+    const rawName = tabParts[1] ?? spaceMatch?.[2]?.trim() ?? rawId;
+    allRawModelIds.add(rawId);
+
+    const matchedSuffix = PRINT_EFFORT_SUFFIXES.find(
+      ({ suffix }) => rawId.length > suffix.length && rawId.toLowerCase().endsWith(suffix)
+    );
+
+    if (matchedSuffix) {
+      const baseId = rawId.slice(0, -matchedSuffix.suffix.length);
+      // Do not strip `-medium` from fixed-only models like `gpt-oss-120b-medium` unless other siblings or known families exist
+      const isFixedVariant = /^gpt-oss-/i.test(rawId);
+      if (!isFixedVariant) {
+        seenEfforts.add(matchedSuffix.effort);
+        let map = variantsByBaseModel.get(baseId);
+        if (!map) {
+          map = new Map<string, string>();
+          variantsByBaseModel.set(baseId, map);
+        }
+        map.set(matchedSuffix.effort, rawId);
+        if (!seenBaseIds.has(baseId)) {
+          seenBaseIds.add(baseId);
+          const cleanName = rawName.replace(/\s*\((?:low|medium|high|extra|xhigh|max)\)\s*$/i, "").trim();
+          models.push({ value: baseId, name: cleanName || baseId });
+        }
+        continue;
+      }
+    }
+
+    if (!seenBaseIds.has(rawId)) {
+      seenBaseIds.add(rawId);
+      models.push({ value: rawId, name: rawName });
+    }
+  }
+
+  const labelMap: Record<string, string> = {
+    low: "Low",
+    medium: "Medium",
+    high: "High",
+    xhigh: "Extra",
+    max: "Max"
+  };
+
+  const thoughtLevels: AcpConfigOptionChoice[] = (
+    seenEfforts.size > 0 ? PRINT_EFFORT_ORDER.filter((e) => seenEfforts.has(e)) : PRINT_EFFORT_ORDER
+  ).map((e) => ({
+    value: e,
+    name: labelMap[e] ?? e
+  }));
+
+  return { models, thoughtLevels, variantsByBaseModel, allRawModelIds };
+}
+
+function hasLocalAntigravityTokenFile(): boolean {
+  const home = os.homedir();
+  const candidates = [
+    process.env.ANTIGRAVITY_CLI_HOME?.trim(),
+    process.env.AGY_HOME?.trim(),
+    home ? path.join(home, ".gemini", "antigravity-cli") : undefined
+  ].filter((v): v is string => Boolean(v));
+
+  for (const dir of candidates) {
+    try {
+      const stat = fsSync.statSync(path.join(dir, "antigravity-oauth-token"));
+      if (stat.isFile() && stat.size > 0) {
+        return true;
+      }
+    } catch {
+      // continue
+    }
+  }
+  return false;
+}
+
+async function inspectLegacyPrintModeStatus(
+  resolvedCommand: string,
+  cwd: string
+): Promise<AcpStatusResult> {
+  let version = "1.x";
+  try {
+    const verOut = await runCliSubprocess({
+      command: resolvedCommand,
+      args: ["--version"],
+      cwd,
+      timeoutMs: 10_000
+    });
+    const firstLine = (verOut.stdout.trim() || verOut.stderr.trim()).split("\n")[0]?.trim();
+    const semver = /(\d+\.\d+\.\d+)/.exec(firstLine ?? "");
+    if (semver) {
+      version = semver[1];
+    } else if (firstLine) {
+      version = firstLine;
+    }
+  } catch {
+    // ignore version failure
+  }
+
+  let modelsResult = {
+    models: [] as AcpConfigOptionChoice[],
+    thoughtLevels: [] as AcpConfigOptionChoice[],
+    variantsByBaseModel: new Map<string, Map<string, string>>(),
+    allRawModelIds: new Set<string>()
+  };
+  let modelsAuthenticated = hasLocalAntigravityTokenFile();
+  let authErrorHint = "";
+
+  try {
+    const modOut = await runCliSubprocess({
+      command: resolvedCommand,
+      args: ["models"],
+      cwd,
+      timeoutMs: 15_000
+    });
+    const combined = `${modOut.stdout}\n${modOut.stderr}`;
+    if (/not signed in|unauthenticated|please log in|login required|sign in first/i.test(combined)) {
+      modelsAuthenticated = false;
+      authErrorHint = "检测到 Antigravity CLI 尚未登录 Google 账号。";
+    } else if (modOut.code === 0 && modOut.stdout.trim().length > 0) {
+      modelsResult = parseLegacyAgyModelsOutput(modOut.stdout);
+      if (modelsResult.models.length > 0) {
+        modelsAuthenticated = true;
+      }
+    }
+  } catch {
+    // ignore models subcommand failure
+  }
+
+  // On macOS Keychain / Windows Credential Manager, credentials may live in OS keyring
+  // without a token file on disk even if `agy models` returned empty; treat as authenticated unless stderr said unauthenticated.
+  if (!authErrorHint && modelsResult.models.length === 0) {
+    modelsAuthenticated = true;
+  }
+
+  legacyCatalogByBinary.set(resolvedCommand, {
+    version,
+    ...modelsResult,
+    authenticated: modelsAuthenticated
+  });
+
+  return {
+    installed: true,
+    authenticated: modelsAuthenticated,
+    runtimeMode: "cli-print",
+    supportsUpgrade: true,
+    resolvedBinary: resolvedCommand,
+    agentName: "Google Antigravity CLI",
+    agentVersion: version,
+    authMethods: [
+      {
+        id: "cli-interactive",
+        name: "终端 Google OAuth 登录 (agy)"
+      }
+    ],
+    models: modelsResult.models,
+    thoughtLevels: modelsResult.thoughtLevels,
+    ...(modelsResult.models[0] ? { currentModel: modelsResult.models[0].value } : {}),
+    message: modelsAuthenticated
+      ? `检测到旧版 Antigravity CLI (v${version}，不含 acp 子命令)，已自动启用无头兼容模式 (agy --print) 直接可用；也可点击「升级 CLI (agy update)」升级至 1.5+ 原生 ACP。`
+      : `${authErrorHint} 请在系统终端运行一次 \`agy\` 完成 Google 登录，或点击「升级 CLI (agy update)」升级至 1.5+ 后直接在浏览器登录。`
+  };
+}
+
+function mapThinkingLevelToLegacyEffort(level: AiThinkingLevel | undefined): string {
+  switch (level ?? "medium") {
+    case "none":
+    case "low":
+      return "low";
+    case "medium":
+      return "medium";
+    case "high":
+      return "high";
+    case "xhigh":
+      return "max";
+  }
+}
+
+function resolveLegacyPrintModelAndEffort(
+  resolvedCommand: string,
+  requestedModel: string | undefined,
+  thinkingLevel: AiThinkingLevel | undefined
+): { effectiveModel?: string; effortFlagValue?: string } {
+  const catalog = legacyCatalogByBinary.get(resolvedCommand);
+  const desiredEffort = mapThinkingLevelToLegacyEffort(thinkingLevel);
+  const trimmedModel = requestedModel?.trim() || catalog?.models[0]?.value || "";
+
+  if (!trimmedModel) {
+    return { effortFlagValue: desiredEffort };
+  }
+
+  // If the user explicitly entered a raw variant ID like `gemini-3.8-flash-low`, honor it unless thinkingLevel differs on its base family!
+  const variantsMap = catalog?.variantsByBaseModel.get(trimmedModel);
+  if (variantsMap && variantsMap.size > 0) {
+    const fallbackChain: Record<string, readonly string[]> = {
+      low: ["low", "medium", "high", "xhigh", "max"],
+      medium: ["medium", "low", "high", "xhigh", "max"],
+      high: ["high", "xhigh", "max", "medium", "low"],
+      max: ["max", "xhigh", "high", "medium", "low"]
+    };
+    for (const candidate of fallbackChain[desiredEffort] ?? [desiredEffort]) {
+      const variantId = variantsMap.get(candidate);
+      if (variantId) {
+        // Effort is already encoded in the model variant ID (e.g. `gemini-3.8-flash-low`), so no `--effort` flag needed!
+        return { effectiveModel: variantId };
+      }
+    }
+  }
+
+  return {
+    effectiveModel: trimmedModel,
+    effortFlagValue: desiredEffort
+  };
+}
+
+async function runLegacyPrintModePrompt(options: {
+  resolvedCommand: string;
+  cwd: string;
+  prompt: string;
+  model?: string;
+  thinkingLevel?: AiThinkingLevel;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<string> {
+  if (!legacyCatalogByBinary.has(options.resolvedCommand)) {
+    await inspectLegacyPrintModeStatus(options.resolvedCommand, options.cwd).catch(() => undefined);
+  }
+
+  const { effectiveModel, effortFlagValue } = resolveLegacyPrintModelAndEffort(
+    options.resolvedCommand,
+    options.model,
+    options.thinkingLevel
+  );
+
+  let unsupported = unsupportedPrintFlagsByBinary.get(options.resolvedCommand);
+  if (!unsupported) {
+    unsupported = new Set<string>();
+    unsupportedPrintFlagsByBinary.set(options.resolvedCommand, unsupported);
+  }
+
+  const buildArgs = (): string[] => {
+    const argv: string[] = [];
+    if (effectiveModel) {
+      argv.push("--model", effectiveModel);
+    }
+    if (effortFlagValue && !unsupported!.has("--effort")) {
+      argv.push("--effort", effortFlagValue);
+    }
+    if (!unsupported!.has("--disable-slash-commands")) {
+      argv.push("--disable-slash-commands");
+    }
+    // IMPORTANT (`COMPAT.md` C2): `--print` consumes the immediately following token as the prompt!
+    argv.push("--print", options.prompt);
+    return argv;
+  };
+
+  let result = await runCliSubprocess({
+    command: options.resolvedCommand,
+    args: buildArgs(),
+    cwd: options.cwd,
+    timeoutMs: options.timeoutMs,
+    signal: options.signal
+  });
+
+  // Auto-strip optional flags (`--effort`, `--disable-slash-commands`) if rejected by an older 1.3/1.4 CLI parser:
+  if (result.code !== 0) {
+    const errText = `${result.stderr}\n${result.stdout}`;
+    let retried = false;
+    if (/--effort\b/i.test(errText) && !unsupported.has("--effort")) {
+      unsupported.add("--effort");
+      retried = true;
+    }
+    if (/--disable-slash-commands\b/i.test(errText) && !unsupported.has("--disable-slash-commands")) {
+      unsupported.add("--disable-slash-commands");
+      retried = true;
+    }
+    if (
+      !retried &&
+      result.code === 2 &&
+      /unknown flag|unknown option|unrecognized|flag provided but not defined/i.test(errText)
+    ) {
+      unsupported.add("--effort");
+      unsupported.add("--disable-slash-commands");
+      retried = true;
+    }
+
+    if (retried) {
+      result = await runCliSubprocess({
+        command: options.resolvedCommand,
+        args: buildArgs(),
+        cwd: options.cwd,
+        timeoutMs: options.timeoutMs,
+        signal: options.signal
+      });
+    }
+  }
+
+  if (result.code !== 0) {
+    const detail = (result.stderr.trim() || result.stdout.trim()).slice(0, 500);
+    if (/not signed in|unauthenticated|please log in|sign in/i.test(detail)) {
+      throw new AcpClientError(
+        "Antigravity CLI 尚未登录 Google 账号，请在终端运行一次 `agy` 完成登录，或升级至 `agy 1.5+`。"
+      );
+    }
+    throw new AcpClientError(
+      `Antigravity CLI (--print) 执行失败 (code=${String(result.code)})${detail ? `: ${detail}` : ""}`
+    );
+  }
+
+  return result.stdout;
+}
+
+// --- Native ACP v1 JSON-RPC Connection (`agy >= 1.5.0` & `agy_acp_server`) ---
+
 class ManagedAcpConnection {
   private readonly pending = new Map<number | string, PendingRpc>();
-  private readonly sessionUpdateListeners = new Map<string, (update: Record<string, unknown>) => void>();
+  private readonly sessionUpdateListeners = new Map<
+    string,
+    (update: Record<string, unknown>) => void
+  >();
   private nextId = 1;
   private stdoutBuffer = "";
   private stderrTail = "";
@@ -399,7 +1036,8 @@ class ManagedAcpConnection {
 
   constructor(
     private readonly proc: AcpProcessLike,
-    readonly signature: string
+    readonly signature: string,
+    readonly resolvedBinary: string
   ) {
     proc.stdout.setEncoding("utf8");
     proc.stderr.setEncoding("utf8");
@@ -420,7 +1058,7 @@ class ManagedAcpConnection {
       if (maybeUrl) {
         this.lastDiscoveredUrl = maybeUrl;
       }
-      this.stderrTail = (this.stderrTail + text).slice(-1600);
+      this.stderrTail = (this.stderrTail + text).slice(-2400);
     });
 
     const handleClose = (reason: string) => {
@@ -428,7 +1066,8 @@ class ManagedAcpConnection {
         return;
       }
       this.closed = true;
-      const suffix = this.stderrTail.trim() ? `: ${this.stderrTail.trim()}` : "";
+      const cleanTail = redactAgyStderr(stripAnsi(this.stderrTail)).trim();
+      const suffix = cleanTail ? `: ${cleanTail}` : "";
       const error = new AcpClientError(`Antigravity ACP process exited (${reason})${suffix}`);
       for (const [, waiter] of this.pending) {
         waiter.reject(error);
@@ -523,6 +1162,8 @@ class ManagedAcpConnection {
       return {
         installed: true,
         authenticated: true,
+        runtimeMode: "acp-stdio",
+        resolvedBinary: this.resolvedBinary,
         ...(meta.agentName ? { agentName: meta.agentName } : {}),
         ...(meta.agentVersion ? { agentVersion: meta.agentVersion } : {}),
         authMethods: meta.authMethods,
@@ -534,19 +1175,22 @@ class ManagedAcpConnection {
             ? { currentModel: legacyCurrentModel }
             : {}),
         ...(thoughtOption?.currentValue ? { currentThoughtLevel: thoughtOption.currentValue } : {}),
-        message: "已连接本地 Antigravity ACP 会话。"
+        message: "已连接本地 Antigravity 原生 ACP 会话。"
       };
     } catch (error) {
       if (error instanceof AcpClientError && error.code === -32000) {
         return {
           installed: true,
           authenticated: false,
+          runtimeMode: "acp-stdio",
+          resolvedBinary: this.resolvedBinary,
           ...(meta.agentName ? { agentName: meta.agentName } : {}),
           ...(meta.agentVersion ? { agentVersion: meta.agentVersion } : {}),
           authMethods: meta.authMethods,
           models: [],
           thoughtLevels: [],
-          message: "Antigravity CLI 尚未登录 Google 账号，请点击「在浏览器中登录 Antigravity」完成授权。"
+          message:
+            "Antigravity CLI 尚未登录 Google 账号，请点击「在浏览器中登录 Antigravity」完成授权。"
         };
       }
       throw error;
@@ -559,7 +1203,9 @@ class ManagedAcpConnection {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(new AcpClientError(`等待浏览器完成 Antigravity OAuth 登录超时 (${timeoutMs}ms)。`));
+        reject(
+          new AcpClientError(`等待浏览器完成 Antigravity OAuth 登录超时 (${timeoutMs}ms)。`)
+        );
       }, timeoutMs);
     });
     try {
@@ -610,7 +1256,6 @@ class ManagedAcpConnection {
           }).catch(() => undefined);
         }
       } else {
-        // Legacy fallback only when `configOptions` is not advertised by the ACP server.
         await this.request("session/set_model", {
           sessionId,
           modelId: trimmedModel
@@ -775,7 +1420,8 @@ class ManagedAcpConnection {
 
     if (typeof parsed.method === "string") {
       if (parsed.method === "session/update" && isObject(parsed.params)) {
-        const sessionId = typeof parsed.params.sessionId === "string" ? parsed.params.sessionId : "";
+        const sessionId =
+          typeof parsed.params.sessionId === "string" ? parsed.params.sessionId : "";
         const update = isObject(parsed.params.update) ? parsed.params.update : parsed.params;
         if (sessionId) {
           this.sessionUpdateListeners.get(sessionId)?.(update);
@@ -840,13 +1486,13 @@ export function resetManagedAcpConnection(): void {
 }
 
 function getOrCreateConnection(options: {
-  command: string;
-  args: string[];
+  resolvedCommand: string;
+  normalizedArgs: string[];
   cwd: string;
 }): ManagedAcpConnection {
   const signature = JSON.stringify({
-    command: options.command,
-    args: options.args,
+    command: options.resolvedCommand,
+    args: options.normalizedArgs,
     cwd: options.cwd
   });
 
@@ -859,11 +1505,11 @@ function getOrCreateConnection(options: {
     sharedConnection = null;
   }
 
-  const proc = activeSpawnFactory(options.command, options.args, {
+  const proc = activeSpawnFactory(options.resolvedCommand, options.normalizedArgs, {
     cwd: options.cwd,
-    env: { ...process.env }
+    env: buildAgyEnv(process.env)
   });
-  sharedConnection = new ManagedAcpConnection(proc, signature);
+  sharedConnection = new ManagedAcpConnection(proc, signature, options.resolvedCommand);
   return sharedConnection;
 }
 
@@ -875,7 +1521,7 @@ async function runCliBrowserLoginCommand(options: {
 }): Promise<{ authUrl?: string }> {
   const proc = activeSpawnFactory(options.command, options.loginArgs, {
     cwd: options.cwd,
-    env: { ...process.env }
+    env: buildAgyEnv(process.env)
   });
 
   let combinedOutput = "";
@@ -907,9 +1553,10 @@ async function runCliBrowserLoginCommand(options: {
       if (code === 0 || code === null) {
         resolve();
       } else {
+        const redacted = redactAgyStderr(stripAnsi(combinedOutput)).trim();
         reject(
           new AcpClientError(
-            `Antigravity 登录命令退出异常 (code=${String(code)})${combinedOutput.trim() ? `: ${combinedOutput.trim()}` : ""}`
+            `Antigravity 登录命令退出异常 (code=${String(code)})${redacted ? `: ${redacted}` : ""}`
           )
         );
       }
@@ -917,7 +1564,9 @@ async function runCliBrowserLoginCommand(options: {
   });
 
   return {
-    ...(extractFirstHttpUrl(combinedOutput) ? { authUrl: extractFirstHttpUrl(combinedOutput) } : {})
+    ...(extractFirstHttpUrl(combinedOutput)
+      ? { authUrl: extractFirstHttpUrl(combinedOutput) }
+      : {})
   };
 }
 
@@ -926,12 +1575,29 @@ export async function getAntigravityAcpStatus(options: {
   args: string[];
   cwd: string;
 }): Promise<AcpStatusResult> {
+  const resolvedCommand = resolveAntigravityExecutable(options.command);
+  const normalizedArgs = normalizeAcpLaunchArgs(resolvedCommand, options.args);
+
+  if (legacyPrintModeBinaries.has(resolvedCommand)) {
+    return inspectLegacyPrintModeStatus(resolvedCommand, options.cwd);
+  }
+
   try {
-    const connection = getOrCreateConnection(options);
+    const connection = getOrCreateConnection({
+      resolvedCommand,
+      normalizedArgs,
+      cwd: options.cwd
+    });
     return await connection.inspectStatus(options.cwd);
   } catch (error) {
     resetManagedAcpConnection();
     const message = getErrorMessage(error);
+
+    if (isLegacyAgyNoAcpSubcommandError(message)) {
+      legacyPrintModeBinaries.add(resolvedCommand);
+      return inspectLegacyPrintModeStatus(resolvedCommand, options.cwd);
+    }
+
     if (/ENOENT|not found|cannot find/i.test(message)) {
       return {
         installed: false,
@@ -939,9 +1605,10 @@ export async function getAntigravityAcpStatus(options: {
         authMethods: [],
         models: [],
         thoughtLevels: [],
-        message: `未检测到本地可执行命令 "${options.command}"，请先安装 Google Antigravity CLI 并确保其在 PATH 中。`
+        message: `未检测到本地可执行命令 "${options.command}"，请安装 Google Antigravity CLI（https://antigravity.google/docs/install?tab=cli）并确保 agy 在 PATH 或默认目录中。`
       };
     }
+
     return {
       installed: false,
       authenticated: false,
@@ -961,17 +1628,52 @@ export async function loginAntigravityAcp(options: {
   timeoutMs?: number;
 }): Promise<AcpLoginResult> {
   const timeoutMs = options.timeoutMs ?? 120_000;
-  const connection = getOrCreateConnection({
-    command: options.command,
-    args: options.args,
-    cwd: options.cwd
-  });
+  const resolvedCommand = resolveAntigravityExecutable(options.command);
+  const normalizedArgs = normalizeAcpLaunchArgs(resolvedCommand, options.args);
 
-  const meta = await connection.ensureInitialized();
+  if (legacyPrintModeBinaries.has(resolvedCommand)) {
+    const status = await inspectLegacyPrintModeStatus(resolvedCommand, options.cwd);
+    return {
+      ok: status.authenticated,
+      authenticated: status.authenticated,
+      methodId: "cli-interactive",
+      status,
+      message: status.authenticated
+        ? `当前旧版 Antigravity CLI (v${status.agentVersion ?? "1.x"}) 已复用本机 Google 登录态并启用无头兼容模式 (agy --print)，可直接测试或使用；如需网页一键登录与原生 ACP，请点击「升级 CLI (agy update)」。`
+        : "当前旧版 Antigravity CLI (1.4.x) 不支持 `agy acp --login`，请先点击「升级 CLI (agy update)」升级至 1.5+，或在系统终端运行一次 `agy` 完成登录。"
+    };
+  }
+
+  let connection: ManagedAcpConnection;
+  let meta: AcpInitializeMetadata;
+  try {
+    connection = getOrCreateConnection({
+      resolvedCommand,
+      normalizedArgs,
+      cwd: options.cwd
+    });
+    meta = await connection.ensureInitialized();
+  } catch (error) {
+    resetManagedAcpConnection();
+    const message = getErrorMessage(error);
+    if (isLegacyAgyNoAcpSubcommandError(message)) {
+      legacyPrintModeBinaries.add(resolvedCommand);
+      const status = await inspectLegacyPrintModeStatus(resolvedCommand, options.cwd);
+      return {
+        ok: status.authenticated,
+        authenticated: status.authenticated,
+        methodId: "cli-interactive",
+        status,
+        message: status.authenticated
+          ? `检测到旧版 Antigravity CLI (v${status.agentVersion ?? "1.x"})，已自动切换为无头兼容模式 (agy --print) 并复用本机 Google 登录态。`
+          : "检测到旧版 Antigravity CLI (1.4.x) 不含 acp 子命令，请点击「升级 CLI (agy update)」升级至 1.5+，或在系统终端运行一次 `agy` 完成 Google 登录。"
+      };
+    }
+    throw error;
+  }
+
   const preferredMethod =
-    (options.methodId
-      ? meta.authMethods.find((m) => m.id === options.methodId)
-      : undefined) ??
+    (options.methodId ? meta.authMethods.find((m) => m.id === options.methodId) : undefined) ??
     meta.authMethods.find((m) => m.id === "oauth-personal") ??
     meta.authMethods[0];
 
@@ -981,7 +1683,7 @@ export async function loginAntigravityAcp(options: {
   if (preferredMethod?.type === "terminal" && preferredMethod.args) {
     resetManagedAcpConnection();
     const cliResult = await runCliBrowserLoginCommand({
-      command: options.command,
+      command: resolvedCommand,
       loginArgs: preferredMethod.args,
       cwd: options.cwd,
       timeoutMs
@@ -992,12 +1694,11 @@ export async function loginAntigravityAcp(options: {
       await connection.authenticateInBrowser(chosenMethodId, timeoutMs);
       authUrl = connection.discoveredAuthUrl;
     } catch (error) {
-      // Fallback to `agy acp --login` when an older ACP binary does not expose JSON-RPC `authenticate`.
       if (error instanceof AcpClientError && error.code === -32601) {
         resetManagedAcpConnection();
-        const fallbackArgs = [...(options.args.length > 0 ? options.args : ["acp"]), "--login"];
+        const fallbackArgs = [...(normalizedArgs.length > 0 ? normalizedArgs : ["acp"]), "--login"];
         const cliResult = await runCliBrowserLoginCommand({
-          command: options.command,
+          command: resolvedCommand,
           loginArgs: fallbackArgs,
           cwd: options.cwd,
           timeoutMs
@@ -1009,7 +1710,6 @@ export async function loginAntigravityAcp(options: {
     }
   }
 
-  // Re-inspect status so newly unlocked models & thought_level options are returned immediately.
   const status = await getAntigravityAcpStatus({
     command: options.command,
     args: options.args,
@@ -1028,19 +1728,99 @@ export async function loginAntigravityAcp(options: {
   };
 }
 
-export async function runAntigravityAcpPrompt(options: AcpPromptOptions): Promise<string> {
-  const connection = getOrCreateConnection({
+/**
+ * Runs `agy update` to upgrade an older pre-1.5 Antigravity CLI to the latest version
+ * with native `agy acp` support, then clears cached legacy flags and re-probes ACP status.
+ */
+export async function upgradeAntigravityCli(options: {
+  command: string;
+  args: string[];
+  cwd: string;
+  timeoutMs?: number;
+}): Promise<AcpUpgradeResult> {
+  const resolvedCommand = resolveAntigravityExecutable(options.command);
+  resetManagedAcpConnection();
+
+  const updateRes = await runCliSubprocess({
+    command: resolvedCommand,
+    args: ["update"],
+    cwd: options.cwd,
+    timeoutMs: options.timeoutMs ?? 120_000
+  });
+
+  // Clear cached legacy mode so we re-probe the newly updated binary!
+  legacyPrintModeBinaries.delete(resolvedCommand);
+  legacyCatalogByBinary.delete(resolvedCommand);
+  unsupportedPrintFlagsByBinary.delete(resolvedCommand);
+
+  const output = `${updateRes.stdout}\n${updateRes.stderr}`.trim().slice(-1200);
+  const status = await getAntigravityAcpStatus({
     command: options.command,
     args: options.args,
     cwd: options.cwd
   });
 
-  return connection.runPrompt({
-    cwd: options.cwd,
-    prompt: options.prompt,
-    model: options.model,
-    thinkingLevel: options.thinkingLevel,
-    timeoutMs: options.timeoutMs ?? 30_000,
-    signal: options.signal
-  });
+  const ok = updateRes.code === 0 || status.runtimeMode === "acp-stdio";
+  return {
+    ok,
+    output,
+    status,
+    message:
+      status.runtimeMode === "acp-stdio"
+        ? `升级成功！已启用原生 Antigravity ACP (${status.agentVersion ? `v${status.agentVersion}` : "1.5+"})。`
+        : ok
+          ? `agy update 执行完成${output ? `：${output}` : ""}`
+          : `agy update 返回退出码 ${String(updateRes.code)}${output ? `：${output}` : ""}；仍可继续使用无头兼容模式 (agy --print)。`
+  };
+}
+
+export async function runAntigravityAcpPrompt(options: AcpPromptOptions): Promise<string> {
+  const resolvedCommand = resolveAntigravityExecutable(options.command);
+  const normalizedArgs = normalizeAcpLaunchArgs(resolvedCommand, options.args);
+  const timeoutMs = options.timeoutMs ?? 45_000;
+
+  if (legacyPrintModeBinaries.has(resolvedCommand)) {
+    return runLegacyPrintModePrompt({
+      resolvedCommand,
+      cwd: options.cwd,
+      prompt: options.prompt,
+      model: options.model,
+      thinkingLevel: options.thinkingLevel,
+      timeoutMs,
+      signal: options.signal
+    });
+  }
+
+  try {
+    const connection = getOrCreateConnection({
+      resolvedCommand,
+      normalizedArgs,
+      cwd: options.cwd
+    });
+
+    return await connection.runPrompt({
+      cwd: options.cwd,
+      prompt: options.prompt,
+      model: options.model,
+      thinkingLevel: options.thinkingLevel,
+      timeoutMs,
+      signal: options.signal
+    });
+  } catch (error) {
+    const message = getErrorMessage(error);
+    if (isLegacyAgyNoAcpSubcommandError(message)) {
+      resetManagedAcpConnection();
+      legacyPrintModeBinaries.add(resolvedCommand);
+      return runLegacyPrintModePrompt({
+        resolvedCommand,
+        cwd: options.cwd,
+        prompt: options.prompt,
+        model: options.model,
+        thinkingLevel: options.thinkingLevel,
+        timeoutMs,
+        signal: options.signal
+      });
+    }
+    throw error;
+  }
 }

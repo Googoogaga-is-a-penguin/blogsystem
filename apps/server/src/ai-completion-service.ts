@@ -6,15 +6,36 @@ import {
   getErrorMessage,
   isAiCompletionProvider,
   isAiOpenAiWireFormat,
+  isAiThinkingLevel,
   type AiCompletionConfig,
   type AiCompletionProvider,
-  type AiOpenAiWireFormat
+  type AiOpenAiWireFormat,
+  type AiThinkingLevel
 } from "@blog-system/content-core";
 
-import { runAntigravityAcpPrompt } from "./acp-client.js";
+import {
+  getAntigravityAcpStatus,
+  loginAntigravityAcp,
+  runAntigravityAcpPrompt,
+  type AcpLoginResult,
+  type AcpStatusResult
+} from "./acp-client.js";
 import { ApiError, ConfigValidationError } from "./errors.js";
+import {
+  DEFAULT_OPENCODE_GO_BASE_URL,
+  ensureValidOpenCodeGoCredentials,
+  mapThinkingLevelForOpenCodeGoModel,
+  OPENCODE_CLIENT_HEADER,
+  resolveOpenCodeGoGatewayTarget
+} from "./opencode-go-auth.js";
 
-export type { AiCompletionConfig, AiCompletionProvider, AiOpenAiWireFormat };
+export { DEFAULT_OPENCODE_GO_BASE_URL };
+export type {
+  AiCompletionConfig,
+  AiCompletionProvider,
+  AiOpenAiWireFormat,
+  AiThinkingLevel
+};
 
 export interface AiCompletionConfigPayload {
   raw: string;
@@ -78,28 +99,37 @@ interface EffectiveAiCompletionSettings {
   acpCommand: string;
   acpArgs: string[];
   maxTokens: number;
-  temperature: number;
+  completionThinkingLevel: AiThinkingLevel;
+  proofreadThinkingLevel: AiThinkingLevel;
 }
 
 const AI_COMPLETION_CONFIG_FILE = "ai-completion.local.json";
 const AI_COMPLETION_TIMEOUT_MS = 30_000;
 const ANTHROPIC_MESSAGES_PATH = "/v1/messages";
 const ANTHROPIC_VERSION_HEADER = "2023-06-01";
-export const DEFAULT_OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1";
 const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 
-// Stable per-process session identifier recommended by OpenCode Go so multi-turn
-// / sequential requests from the same editor session share routing affinity.
+// Stable per-process session identifier required by OpenCode Go so sequential
+// editor requests share routing affinity.
 const OPENCODE_SESSION_ID = `blog-system-${crypto.randomUUID()}`;
 
 const DEFAULT_AI_COMPLETION_CONFIG: Required<
-  Pick<AiCompletionConfig, "enabled" | "baseUrl" | "model" | "maxTokens" | "temperature">
+  Pick<
+    AiCompletionConfig,
+    | "enabled"
+    | "baseUrl"
+    | "model"
+    | "maxTokens"
+    | "completionThinkingLevel"
+    | "proofreadThinkingLevel"
+  >
 > = {
   enabled: false,
   baseUrl: DEFAULT_OPENAI_BASE_URL,
   model: "",
   maxTokens: 128,
-  temperature: 0.2
+  completionThinkingLevel: "none",
+  proofreadThinkingLevel: "medium"
 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -170,8 +200,16 @@ function validateAndNormalizeAiConfig(raw: unknown): AiCompletionConfig {
     throw new ConfigValidationError('AI completion config requires "maxTokens" to be a number when provided.');
   }
 
-  if (raw.temperature !== undefined && typeof raw.temperature !== "number") {
-    throw new ConfigValidationError('AI completion config requires "temperature" to be a number when provided.');
+  if (raw.completionThinkingLevel !== undefined && !isAiThinkingLevel(raw.completionThinkingLevel)) {
+    throw new ConfigValidationError(
+      'AI completion config requires "completionThinkingLevel" to be "none", "low", "medium", "high", or "xhigh" when provided.'
+    );
+  }
+
+  if (raw.proofreadThinkingLevel !== undefined && !isAiThinkingLevel(raw.proofreadThinkingLevel)) {
+    throw new ConfigValidationError(
+      'AI completion config requires "proofreadThinkingLevel" to be "none", "low", "medium", "high", or "xhigh" when provided.'
+    );
   }
 
   const normalized: AiCompletionConfig = {
@@ -180,7 +218,14 @@ function validateAndNormalizeAiConfig(raw: unknown): AiCompletionConfig {
     model: raw.model
   };
 
-  if (raw.apiKey !== undefined) {
+  // Only persist `apiKey` for API-key providers (OpenAI / Anthropic).
+  // OpenCode Go and Antigravity ACP authenticate via browser OAuth without API keys.
+  const effectiveProvider = raw.provider;
+  if (
+    raw.apiKey !== undefined &&
+    effectiveProvider !== "opencode-go" &&
+    effectiveProvider !== "antigravity-acp"
+  ) {
     normalized.apiKey = raw.apiKey;
   }
   if (raw.provider !== undefined) {
@@ -204,8 +249,11 @@ function validateAndNormalizeAiConfig(raw: unknown): AiCompletionConfig {
   if (raw.maxTokens !== undefined) {
     normalized.maxTokens = raw.maxTokens;
   }
-  if (raw.temperature !== undefined) {
-    normalized.temperature = raw.temperature;
+  if (raw.completionThinkingLevel !== undefined) {
+    normalized.completionThinkingLevel = raw.completionThinkingLevel;
+  }
+  if (raw.proofreadThinkingLevel !== undefined) {
+    normalized.proofreadThinkingLevel = raw.proofreadThinkingLevel;
   }
 
   return normalized;
@@ -268,6 +316,11 @@ function parseProviderEnv(value: string | undefined): AiCompletionProvider | und
   return isAiCompletionProvider(normalized) ? normalized : undefined;
 }
 
+function parseThinkingLevelEnv(value: string | undefined): AiThinkingLevel | undefined {
+  const normalized = value?.trim().toLowerCase();
+  return isAiThinkingLevel(normalized) ? normalized : undefined;
+}
+
 function detectProviderFromBaseUrl(baseUrl: string): AiCompletionProvider {
   const lowered = baseUrl.toLowerCase();
   if (lowered.includes("opencode.ai/zen/go") || lowered.includes("opencode.ai/inference/go")) {
@@ -287,24 +340,22 @@ function resolveEffectiveSettingsFromConfig(config: AiCompletionConfig): Effecti
     config.provider ??
     detectProviderFromBaseUrl(rawBaseUrl);
 
-  // When opencode-go is selected and baseUrl was left blank or at the stock OpenAI default,
-  // route to the official OpenCode Go subscription endpoint automatically.
   const baseUrl =
     provider === "opencode-go" &&
-    (!rawBaseUrl.trim() || rawBaseUrl.trim() === DEFAULT_OPENAI_BASE_URL)
+    (!rawBaseUrl.trim() ||
+      rawBaseUrl.trim() === DEFAULT_OPENAI_BASE_URL ||
+      rawBaseUrl.trim().startsWith("https://opencode.ai/zen/go"))
       ? firstNonEmptyEnv(process.env.OPENCODE_GO_API_BASE) ?? DEFAULT_OPENCODE_GO_BASE_URL
       : rawBaseUrl;
 
   const model = firstNonEmptyEnv(process.env.AI_COMPLETION_MODEL) ?? config.model;
+
+  // API keys apply ONLY to `openai` / `anthropic`.
+  // `opencode-go` uses OAuth 2.0 Device Flow tokens; `antigravity-acp` uses native `agy` Google OAuth.
   const apiKey =
-    firstNonEmptyEnv(
-      process.env.AI_COMPLETION_API_KEY,
-      config.apiKey,
-      provider === "opencode-go"
-        ? firstNonEmptyEnv(process.env.OPENCODE_GO_API_KEY, process.env.OPENCODE_API_KEY)
-        : undefined,
-      provider === "antigravity-acp" ? process.env.GEMINI_API_KEY : undefined
-    );
+    provider === "openai" || provider === "anthropic"
+      ? firstNonEmptyEnv(process.env.AI_COMPLETION_API_KEY, config.apiKey)
+      : undefined;
 
   const enabled =
     enabledEnv === "true" || enabledEnv === "1"
@@ -317,8 +368,6 @@ function resolveEffectiveSettingsFromConfig(config: AiCompletionConfig): Effecti
     firstNonEmptyEnv(process.env.AI_ACP_COMMAND, config.acpCommand, process.env.AGY_BIN) ?? "agy";
   const acpArgs = config.acpArgs && config.acpArgs.length > 0 ? config.acpArgs : ["acp"];
 
-  // Infer wire format when baseUrl explicitly ends with `/completions` (not `/chat/completions`)
-  // or `/responses`.
   const trimmedBase = baseUrl.replace(/\/+$/, "");
   const inferredWireFormat: AiOpenAiWireFormat =
     config.wireFormat ??
@@ -327,6 +376,16 @@ function resolveEffectiveSettingsFromConfig(config: AiCompletionConfig): Effecti
       : trimmedBase.endsWith("/completions") && !trimmedBase.endsWith("/chat/completions")
         ? "completions"
         : "chat");
+
+  const completionThinkingLevel =
+    parseThinkingLevelEnv(process.env.AI_COMPLETION_THINKING_LEVEL) ??
+    config.completionThinkingLevel ??
+    DEFAULT_AI_COMPLETION_CONFIG.completionThinkingLevel;
+
+  const proofreadThinkingLevel =
+    parseThinkingLevelEnv(process.env.AI_PROOFREAD_THINKING_LEVEL) ??
+    config.proofreadThinkingLevel ??
+    DEFAULT_AI_COMPLETION_CONFIG.proofreadThinkingLevel;
 
   return {
     enabled,
@@ -340,7 +399,8 @@ function resolveEffectiveSettingsFromConfig(config: AiCompletionConfig): Effecti
     acpCommand,
     acpArgs,
     maxTokens: config.maxTokens ?? DEFAULT_AI_COMPLETION_CONFIG.maxTokens,
-    temperature: config.temperature ?? DEFAULT_AI_COMPLETION_CONFIG.temperature
+    completionThinkingLevel,
+    proofreadThinkingLevel
   };
 }
 
@@ -357,14 +417,6 @@ export async function resolveAiCompletionStatus(configRoot: string): Promise<AiC
     model: effective.model,
     baseUrl: effective.baseUrl
   };
-}
-
-function normalizeUpstreamModel(provider: AiCompletionProvider, model: string): string {
-  const trimmed = model.trim();
-  if (provider === "opencode-go") {
-    return trimmed.replace(/^opencode[-_]go\//i, "");
-  }
-  return trimmed;
 }
 
 interface PromptPair {
@@ -409,6 +461,47 @@ function buildAiProofreadPrompt(input: AiProofreadInput): PromptPair {
   };
 }
 
+function computeThinkingTokenReserve(thinkingLevel: AiThinkingLevel): number {
+  switch (thinkingLevel) {
+    case "none":
+      return 0;
+    case "low":
+      return 512;
+    case "medium":
+      return 1536;
+    case "high":
+      return 3072;
+    case "xhigh":
+      return 6144;
+  }
+}
+
+function mapOpenAiReasoningEffort(model: string, level: AiThinkingLevel): string {
+  if (level === "xhigh") {
+    // Models known to accept `xhigh` directly (`gpt-5*`, `o3-pro`, `grok-*`); otherwise clamp to `high`.
+    if (/^(?:gpt-5|gpt-6|o3-pro|grok-)/i.test(model.trim())) {
+      return "xhigh";
+    }
+    return "high";
+  }
+  return level;
+}
+
+function anthropicThinkingBudget(level: AiThinkingLevel): number {
+  switch (level) {
+    case "none":
+      return 0;
+    case "low":
+      return 1024;
+    case "medium":
+      return 4096;
+    case "high":
+      return 8192;
+    case "xhigh":
+      return 16384;
+  }
+}
+
 interface UpstreamRequest {
   url: string;
   headers: Record<string, string>;
@@ -416,36 +509,144 @@ interface UpstreamRequest {
   responseFormat: "openai-chat" | "openai-completions" | "openai-responses" | "anthropic";
 }
 
-function buildHttpUpstreamRequest(
+function buildOpenCodeGoUpstreamRequest(
   settings: EffectiveAiCompletionSettings,
-  prompt: PromptPair
+  prompt: PromptPair,
+  thinkingLevel: AiThinkingLevel,
+  credentials: { accessToken: string; orgId?: string }
 ): UpstreamRequest {
-  const maxTokens = Math.max(settings.maxTokens, prompt.maxTokensOverride ?? 0);
-  const model = normalizeUpstreamModel(settings.provider, settings.model);
+  const baseMaxTokens = Math.max(settings.maxTokens, prompt.maxTokensOverride ?? 0);
+  const reserve = computeThinkingTokenReserve(thinkingLevel);
+  const maxTokens = baseMaxTokens + reserve;
+
+  const target = resolveOpenCodeGoGatewayTarget(settings.baseUrl, settings.model);
+  const openCodeHeaders: Record<string, string> = {
+    "x-opencode-session": OPENCODE_SESSION_ID,
+    "x-opencode-request": crypto.randomUUID(),
+    "x-opencode-client": OPENCODE_CLIENT_HEADER,
+    ...(credentials.orgId
+      ? {
+          "x-opencode-org-id": credentials.orgId,
+          "x-org-id": credentials.orgId
+        }
+      : {})
+  };
+
+  if (target.protocol === "anthropic-messages") {
+    const isClaude = /^claude-/i.test(target.wireModelId);
+    const budget = anthropicThinkingBudget(thinkingLevel);
+    const body: Record<string, unknown> = {
+      model: target.wireModelId,
+      max_tokens: budget > 0 && !isClaude ? Math.max(maxTokens, budget + 512) : maxTokens,
+      system: prompt.system,
+      messages: [{ role: "user", content: prompt.user }],
+      ...(prompt.stopSequences ? { stop_sequences: prompt.stopSequences } : {})
+    };
+
+    if (thinkingLevel !== "none") {
+      if (isClaude) {
+        body.thinking = { type: "adaptive" };
+        body.output_config = { effort: thinkingLevel === "xhigh" ? "max" : thinkingLevel };
+      } else {
+        body.thinking = { type: "enabled", budget_tokens: budget };
+      }
+    }
+
+    return {
+      url: target.url,
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": credentials.accessToken,
+        "anthropic-version": ANTHROPIC_VERSION_HEADER,
+        ...openCodeHeaders
+      },
+      body,
+      responseFormat: "anthropic"
+    };
+  }
+
+  const bearerHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${credentials.accessToken}`,
+    ...openCodeHeaders
+  };
+
+  const effort = mapThinkingLevelForOpenCodeGoModel(target.wireModelId, thinkingLevel);
+
+  if (target.protocol === "openai-responses") {
+    return {
+      url: target.url,
+      headers: bearerHeaders,
+      body: {
+        model: target.wireModelId,
+        instructions: prompt.system,
+        input: prompt.user,
+        max_output_tokens: maxTokens,
+        ...(effort ? { reasoning: { effort } } : {})
+      },
+      responseFormat: "openai-responses"
+    };
+  }
+
+  // IMPORTANT: Never send both `thinking` and `reasoning_effort` on OpenCode Go
+  // (triggers HTTP 400 `cannot specify both 'thinking' and 'reasoning_effort'`),
+  // and never send `temperature`.
+  return {
+    url: target.url,
+    headers: bearerHeaders,
+    body: {
+      model: target.wireModelId,
+      messages: [
+        { role: "system", content: prompt.system },
+        { role: "user", content: prompt.user }
+      ],
+      max_tokens: maxTokens,
+      ...(effort ? { reasoning_effort: effort } : {}),
+      ...(prompt.stopSequences && thinkingLevel === "none" ? { stop: prompt.stopSequences } : {})
+    },
+    responseFormat: "openai-chat"
+  };
+}
+
+function isOfficialOpenAiHost(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "api.openai.com";
+  } catch {
+    return false;
+  }
+}
+
+function buildStandardHttpUpstreamRequest(
+  settings: EffectiveAiCompletionSettings,
+  prompt: PromptPair,
+  thinkingLevel: AiThinkingLevel
+): UpstreamRequest {
+  const baseMaxTokens = Math.max(settings.maxTokens, prompt.maxTokensOverride ?? 0);
+  const reserve = computeThinkingTokenReserve(thinkingLevel);
+  const maxTokens = baseMaxTokens + reserve;
+  const model = settings.model.trim();
   const rawBase = settings.baseUrl.replace(/\/+$/, "");
 
-  const isOpenCodeGoAnthropic =
-    settings.provider === "opencode-go" && rawBase.endsWith("/messages");
-
-  if (settings.provider === "anthropic" || isOpenCodeGoAnthropic) {
-    const url = rawBase.endsWith(ANTHROPIC_MESSAGES_PATH) || rawBase.endsWith("/messages")
-      ? rawBase
-      : `${rawBase}${ANTHROPIC_MESSAGES_PATH}`;
+  if (settings.provider === "anthropic") {
+    const url =
+      rawBase.endsWith(ANTHROPIC_MESSAGES_PATH) || rawBase.endsWith("/messages")
+        ? rawBase
+        : `${rawBase}${ANTHROPIC_MESSAGES_PATH}`;
+    const budget = anthropicThinkingBudget(thinkingLevel);
     return {
       url,
       headers: {
         "content-type": "application/json",
         ...(settings.apiKey ? { "x-api-key": settings.apiKey } : {}),
-        "anthropic-version": ANTHROPIC_VERSION_HEADER,
-        ...(settings.provider === "opencode-go" ? { "x-opencode-session": OPENCODE_SESSION_ID } : {})
+        "anthropic-version": ANTHROPIC_VERSION_HEADER
       },
       body: {
         model,
-        max_tokens: maxTokens,
-        temperature: settings.temperature,
+        max_tokens: budget > 0 ? Math.max(maxTokens, budget + 512) : maxTokens,
         system: prompt.system,
         messages: [{ role: "user", content: prompt.user }],
-        ...(prompt.stopSequences ? { stop_sequences: prompt.stopSequences } : {})
+        ...(budget > 0 ? { thinking: { type: "enabled", budget_tokens: budget } } : {}),
+        ...(prompt.stopSequences && budget === 0 ? { stop_sequences: prompt.stopSequences } : {})
       },
       responseFormat: "anthropic"
     };
@@ -453,8 +654,7 @@ function buildHttpUpstreamRequest(
 
   const commonHeaders: Record<string, string> = {
     "Content-Type": "application/json",
-    ...(settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {}),
-    ...(settings.provider === "opencode-go" ? { "x-opencode-session": OPENCODE_SESSION_ID } : {})
+    ...(settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {})
   };
 
   if (settings.wireFormat === "completions") {
@@ -468,13 +668,14 @@ function buildHttpUpstreamRequest(
       body: {
         model,
         prompt: `${prompt.system}\n\n${prompt.user}\n`,
-        max_tokens: maxTokens,
-        temperature: settings.temperature,
+        max_tokens: baseMaxTokens,
         ...(prompt.stopSequences ? { stop: prompt.stopSequences } : {})
       },
       responseFormat: "openai-completions"
     };
   }
+
+  const effort = mapOpenAiReasoningEffort(model, thinkingLevel);
 
   if (settings.wireFormat === "responses") {
     const url = rawBase.endsWith("/responses") ? rawBase : `${rawBase}/responses`;
@@ -486,13 +687,15 @@ function buildHttpUpstreamRequest(
         instructions: prompt.system,
         input: prompt.user,
         max_output_tokens: maxTokens,
-        temperature: settings.temperature
+        reasoning: { effort }
       },
       responseFormat: "openai-responses"
     };
   }
 
   const url = rawBase.endsWith("/chat/completions") ? rawBase : `${rawBase}/chat/completions`;
+  const useMaxCompletionTokens = isOfficialOpenAiHost(rawBase);
+
   return {
     url,
     headers: commonHeaders,
@@ -502,12 +705,65 @@ function buildHttpUpstreamRequest(
         { role: "system", content: prompt.system },
         { role: "user", content: prompt.user }
       ],
-      max_tokens: maxTokens,
-      temperature: settings.temperature,
-      ...(prompt.stopSequences ? { stop: prompt.stopSequences } : {})
+      ...(useMaxCompletionTokens
+        ? { max_completion_tokens: maxTokens }
+        : { max_tokens: maxTokens }),
+      reasoning_effort: effort,
+      ...(prompt.stopSequences && thinkingLevel === "none" ? { stop: prompt.stopSequences } : {})
     },
     responseFormat: "openai-chat"
   };
+}
+
+/**
+ * Patches an outgoing request body if an OpenAI-compatible gateway returned HTTP 400
+ * rejecting `reasoning_effort`, `reasoning`, `thinking`, or `max_completion_tokens` / `max_tokens`.
+ * Returns `true` when a patch was applied so the caller can retry once cleanly.
+ */
+function patchRejected400Body(body: Record<string, unknown>, errorDetail: string): boolean {
+  if (/thinking[- ]only|cannot disable|none.*invalid|only accepts.*low/i.test(errorDetail)) {
+    if (body.reasoning_effort === "none") {
+      body.reasoning_effort = "low";
+      return true;
+    }
+    if (
+      isObject(body.reasoning) &&
+      body.reasoning.effort === "none"
+    ) {
+      body.reasoning = { ...body.reasoning, effort: "low" };
+      return true;
+    }
+  }
+
+  if (/\b(?:reasoning_effort|reasoning|thinking)\b/i.test(errorDetail)) {
+    if ("reasoning_effort" in body) {
+      delete body.reasoning_effort;
+      return true;
+    }
+    if ("reasoning" in body) {
+      delete body.reasoning;
+      return true;
+    }
+    if ("thinking" in body) {
+      delete body.thinking;
+      delete body.output_config;
+      return true;
+    }
+  }
+
+  if (/\bmax_completion_tokens\b/i.test(errorDetail) && "max_completion_tokens" in body) {
+    body.max_tokens = body.max_completion_tokens;
+    delete body.max_completion_tokens;
+    return true;
+  }
+
+  if (/\bmax_tokens\b/i.test(errorDetail) && "max_tokens" in body) {
+    body.max_completion_tokens = body.max_tokens;
+    delete body.max_tokens;
+    return true;
+  }
+
+  return false;
 }
 
 function extractOpenAiChatContent(payload: unknown): string | undefined {
@@ -600,16 +856,43 @@ function validateReadySettings(settings: EffectiveAiCompletionSettings): void {
   if (!settings.enabled) {
     throw new ApiError(400, "AI completion is not enabled.");
   }
-  // Antigravity ACP can run with the agent's default account model when `model` is omitted;
-  // HTTP providers require an explicit model identifier.
   if (settings.provider !== "antigravity-acp" && !settings.model.trim()) {
     throw new ApiError(400, "AI completion is not enabled.");
   }
 }
 
+async function sendJsonPost(
+  url: string,
+  headers: Record<string, string>,
+  body: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<Response> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  signal?.addEventListener("abort", onExternalAbort, { once: true });
+  const timeout = setTimeout(() => controller.abort(), AI_COMPLETION_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, {
+      method: "POST",
+      signal: controller.signal,
+      headers,
+      body: JSON.stringify(body)
+    });
+  } catch (error) {
+    console.error(`AI completion request failed: ${getErrorMessage(error)}`);
+    throw new ApiError(502, "AI completion request failed.");
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
 async function executeAiPrompt(
+  configRoot: string,
   settings: EffectiveAiCompletionSettings,
   prompt: PromptPair,
+  thinkingLevel: AiThinkingLevel,
   options?: { workspaceRoot?: string; signal?: AbortSignal }
 ): Promise<string | undefined> {
   if (settings.provider === "antigravity-acp") {
@@ -621,7 +904,7 @@ async function executeAiPrompt(
         cwd: options?.workspaceRoot ?? process.cwd(),
         prompt: combinedPrompt,
         model: settings.model,
-        apiKey: settings.apiKey,
+        thinkingLevel,
         timeoutMs: AI_COMPLETION_TIMEOUT_MS,
         signal: options?.signal
       });
@@ -631,26 +914,55 @@ async function executeAiPrompt(
     }
   }
 
-  const upstream = buildHttpUpstreamRequest(settings, prompt);
-  const controller = new AbortController();
-  const onExternalAbort = () => controller.abort();
-  options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
-  const timeout = setTimeout(() => controller.abort(), AI_COMPLETION_TIMEOUT_MS);
-
-  let response: Response;
-  try {
-    response = await fetch(upstream.url, {
-      method: "POST",
-      signal: controller.signal,
-      headers: upstream.headers,
-      body: JSON.stringify(upstream.body)
+  let upstream: UpstreamRequest;
+  if (settings.provider === "opencode-go") {
+    const credentials = await ensureValidOpenCodeGoCredentials(configRoot, {
+      signal: options?.signal
     });
-  } catch (error) {
-    console.error(`AI completion request failed: ${getErrorMessage(error)}`);
-    throw new ApiError(502, "AI completion request failed.");
-  } finally {
-    clearTimeout(timeout);
-    options?.signal?.removeEventListener("abort", onExternalAbort);
+    upstream = buildOpenCodeGoUpstreamRequest(settings, prompt, thinkingLevel, credentials);
+  } else {
+    upstream = buildStandardHttpUpstreamRequest(settings, prompt, thinkingLevel);
+  }
+
+  let response = await sendJsonPost(
+    upstream.url,
+    upstream.headers,
+    upstream.body,
+    options?.signal
+  );
+
+  // OpenCode Go OAuth 401: force-refresh OAuth access_token once and retry transparently.
+  if (response.status === 401 && settings.provider === "opencode-go") {
+    const refreshed = await ensureValidOpenCodeGoCredentials(configRoot, {
+      forceRefresh: true,
+      signal: options?.signal
+    });
+    upstream = buildOpenCodeGoUpstreamRequest(settings, prompt, thinkingLevel, refreshed);
+    response = await sendJsonPost(
+      upstream.url,
+      upstream.headers,
+      upstream.body,
+      options?.signal
+    );
+  }
+
+  // HTTP 400 parameter mismatch (e.g. non-reasoning model rejecting `reasoning_effort`
+  // or thinking-only model rejecting `"none"`): patch body once and retry.
+  if (response.status === 400) {
+    const firstExcerpt = (await response.text().catch(() => "")).slice(0, 600);
+    const clonedBody = { ...upstream.body };
+    if (patchRejected400Body(clonedBody, firstExcerpt)) {
+      upstream = { ...upstream, body: clonedBody };
+      response = await sendJsonPost(
+        upstream.url,
+        upstream.headers,
+        upstream.body,
+        options?.signal
+      );
+    } else {
+      console.error(`AI completion upstream responded 400: ${firstExcerpt}`);
+      throw new ApiError(502, "AI completion request failed.");
+    }
   }
 
   if (!response.ok) {
@@ -693,11 +1005,9 @@ export function trimCompletionBoundaryOverlap(
     return "";
   }
 
-  // Trim suffix overlap (up to 24 chars) so e.g. `+ 1$` before an existing `$` becomes `+ 1`.
   const maxSuffixOverlap = Math.min(result.length, suffix.length, 24);
   for (let len = maxSuffixOverlap; len >= 1; len -= 1) {
     if (result.endsWith(suffix.slice(0, len))) {
-      // Only strip single-character overlap when it is a closing delimiter like $, ), }, ], `
       if (len === 1 && !/^[$)}\]`]$/.test(suffix[0])) {
         continue;
       }
@@ -706,7 +1016,6 @@ export function trimCompletionBoundaryOverlap(
     }
   }
 
-  // Trim prefix overlap if the model echoed the tail of `prefix` (minimum 3 chars to avoid false hits).
   const maxPrefixOverlap = Math.min(result.length, prefix.length, 32);
   for (let len = maxPrefixOverlap; len >= 3; len -= 1) {
     if (prefix.endsWith(result.slice(0, len))) {
@@ -731,7 +1040,13 @@ export async function completeAiInline(
   }
 
   const prompt = buildAiCompletionPrompt(input);
-  const content = await executeAiPrompt(settings, prompt, options);
+  const content = await executeAiPrompt(
+    configRoot,
+    settings,
+    prompt,
+    settings.completionThinkingLevel,
+    options
+  );
 
   if (typeof content !== "string") {
     return { completion: "" };
@@ -811,7 +1126,6 @@ export function parseProofreadIssuesFromModelOutput(
     }
     const offsetTo = offsetFrom + original.length;
 
-    // Avoid overlapping ranges in the same paragraph pass.
     if (resolved.some((prev) => offsetFrom < prev.offsetTo && offsetTo > prev.offsetFrom)) {
       continue;
     }
@@ -844,7 +1158,13 @@ export async function proofreadAiParagraph(
   }
 
   const prompt = buildAiProofreadPrompt(input);
-  const content = await executeAiPrompt(settings, prompt, options);
+  const content = await executeAiPrompt(
+    configRoot,
+    settings,
+    prompt,
+    settings.proofreadThinkingLevel,
+    options
+  );
   if (typeof content !== "string") {
     return { issues: [] };
   }
@@ -870,11 +1190,12 @@ export async function testAiConnection(
   });
 
   if (settings.provider !== "antigravity-acp" && !settings.model.trim()) {
-    throw new ApiError(400, "请先填写模型名称（Model）。");
+    throw new ApiError(400, "请先选择或填写模型名称（Model）。");
   }
 
   const startedAt = Date.now();
   const content = await executeAiPrompt(
+    configRoot,
     {
       ...settings,
       maxTokens: Math.min(Math.max(settings.maxTokens, 32), 128)
@@ -883,6 +1204,7 @@ export async function testAiConnection(
       system: "Reply with the single word OK.",
       user: "Ping"
     },
+    settings.completionThinkingLevel,
     options
   );
   const latencyMs = Date.now() - startedAt;
@@ -895,4 +1217,43 @@ export async function testAiConnection(
     latencyMs,
     message: preview ? `连接成功 (${latencyMs}ms): ${preview}` : `连接成功 (${latencyMs}ms)`
   };
+}
+
+export async function inspectAntigravityAcp(
+  configRoot: string,
+  draft?: { acpCommand?: string; acpArgs?: string[] },
+  options?: { workspaceRoot?: string }
+): Promise<AcpStatusResult> {
+  const saved = (await readAiCompletionConfig(configRoot)).value;
+  const effective = resolveEffectiveSettingsFromConfig({
+    ...saved,
+    ...(draft?.acpCommand !== undefined ? { acpCommand: draft.acpCommand } : {}),
+    ...(draft?.acpArgs !== undefined ? { acpArgs: draft.acpArgs } : {})
+  });
+
+  return getAntigravityAcpStatus({
+    command: effective.acpCommand,
+    args: effective.acpArgs,
+    cwd: options?.workspaceRoot ?? process.cwd()
+  });
+}
+
+export async function triggerAntigravityAcpLogin(
+  configRoot: string,
+  input?: { methodId?: string; acpCommand?: string; acpArgs?: string[] },
+  options?: { workspaceRoot?: string }
+): Promise<AcpLoginResult> {
+  const saved = (await readAiCompletionConfig(configRoot)).value;
+  const effective = resolveEffectiveSettingsFromConfig({
+    ...saved,
+    ...(input?.acpCommand !== undefined ? { acpCommand: input.acpCommand } : {}),
+    ...(input?.acpArgs !== undefined ? { acpArgs: input.acpArgs } : {})
+  });
+
+  return loginAntigravityAcp({
+    command: effective.acpCommand,
+    args: effective.acpArgs,
+    cwd: options?.workspaceRoot ?? process.cwd(),
+    methodId: input?.methodId
+  });
 }

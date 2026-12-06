@@ -2,12 +2,22 @@ import { Router } from "express";
 
 import {
   completeAiInline,
+  inspectAntigravityAcp,
   loadAiCompletionConfig,
   proofreadAiParagraph,
   resolveAiCompletionStatus,
   saveAiCompletionConfig,
-  testAiConnection
+  testAiConnection,
+  triggerAntigravityAcpLogin
 } from "../ai-completion-service.js";
+import {
+  getOpenCodeGoAuthStatus,
+  listOpenCodeGoModels,
+  logoutOpenCodeGo,
+  pollOpenCodeGoDeviceAuth,
+  selectOpenCodeGoOrg,
+  startOpenCodeGoDeviceAuth
+} from "../opencode-go-auth.js";
 
 export interface AiCompletionRouterDeps {
   configRoot: string;
@@ -94,6 +104,126 @@ export function createAiCompletionRouter(deps: AiCompletionRouterDeps) {
         await testAiConnection(deps.configRoot, raw, {
           workspaceRoot: deps.workspaceRoot
         })
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // --- OpenCode Go Browser OAuth Device Authorization & Live Catalog ---
+
+  router.get("/api/ai/opencode-go/auth/status", async (_req, res, next) => {
+    try {
+      res.json(await getOpenCodeGoAuthStatus(deps.configRoot));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/api/ai/opencode-go/auth/start", async (_req, res, next) => {
+    try {
+      res.json(await startOpenCodeGoDeviceAuth(deps.configRoot));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/api/ai/opencode-go/auth/poll", async (_req, res, next) => {
+    try {
+      res.json(await pollOpenCodeGoDeviceAuth(deps.configRoot));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/api/ai/opencode-go/auth/org", async (req, res, next) => {
+    try {
+      const { orgId } = (req.body ?? {}) as { orgId?: unknown };
+      if (typeof orgId !== "string" || !orgId.trim()) {
+        res.status(400).json({ error: "orgId is required." });
+        return;
+      }
+      res.json(await selectOpenCodeGoOrg(deps.configRoot, orgId.trim()));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/api/ai/opencode-go/auth/logout", async (_req, res, next) => {
+    try {
+      res.json(await logoutOpenCodeGo(deps.configRoot));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get("/api/ai/opencode-go/models", async (_req, res, next) => {
+    try {
+      res.json(await listOpenCodeGoModels(deps.configRoot));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // --- Antigravity ACP Browser Google OAuth & Session Discovery ---
+
+  router.post("/api/ai/acp/status", async (req, res, next) => {
+    try {
+      const { acpCommand, acpArgs } = (req.body ?? {}) as {
+        acpCommand?: unknown;
+        acpArgs?: unknown;
+      };
+      if (acpCommand !== undefined && typeof acpCommand !== "string") {
+        res.status(400).json({ error: "acpCommand must be a string when provided." });
+        return;
+      }
+      if (
+        acpArgs !== undefined &&
+        (!Array.isArray(acpArgs) || !acpArgs.every((item) => typeof item === "string"))
+      ) {
+        res.status(400).json({ error: "acpArgs must be an array of strings when provided." });
+        return;
+      }
+      res.json(
+        await inspectAntigravityAcp(
+          deps.configRoot,
+          { acpCommand, acpArgs },
+          { workspaceRoot: deps.workspaceRoot }
+        )
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/api/ai/acp/login", async (req, res, next) => {
+    try {
+      const { methodId, acpCommand, acpArgs } = (req.body ?? {}) as {
+        methodId?: unknown;
+        acpCommand?: unknown;
+        acpArgs?: unknown;
+      };
+      if (methodId !== undefined && typeof methodId !== "string") {
+        res.status(400).json({ error: "methodId must be a string when provided." });
+        return;
+      }
+      if (acpCommand !== undefined && typeof acpCommand !== "string") {
+        res.status(400).json({ error: "acpCommand must be a string when provided." });
+        return;
+      }
+      if (
+        acpArgs !== undefined &&
+        (!Array.isArray(acpArgs) || !acpArgs.every((item) => typeof item === "string"))
+      ) {
+        res.status(400).json({ error: "acpArgs must be an array of strings when provided." });
+        return;
+      }
+      res.json(
+        await triggerAntigravityAcpLogin(
+          deps.configRoot,
+          { methodId, acpCommand, acpArgs },
+          { workspaceRoot: deps.workspaceRoot }
+        )
       );
     } catch (error) {
       next(error);

@@ -208,6 +208,70 @@ export interface AiConnectionTestPayload {
   message: string;
 }
 
+export interface OpenCodeGoOrg {
+  id: string;
+  name: string;
+}
+
+export interface OpenCodeGoAuthStatus {
+  connected: boolean;
+  source?: "workbench" | "local-cli";
+  email?: string;
+  accountId?: string;
+  orgId?: string;
+  orgName?: string;
+  scopedOrgId?: string;
+  orgs: OpenCodeGoOrg[];
+  expiresAt?: number;
+  pending?: {
+    userCode: string;
+    verificationUrl: string;
+    expiresAt: number;
+    intervalSeconds: number;
+  };
+}
+
+export interface OpenCodeGoModelItem {
+  id: string;
+  name: string;
+  reasoning: boolean;
+  efforts?: string[];
+}
+
+export interface AcpOptionChoice {
+  value: string;
+  name: string;
+}
+
+export interface AcpAuthMethod {
+  id: string;
+  name: string;
+  description?: string;
+  type?: string;
+}
+
+export interface AcpStatusPayload {
+  installed: boolean;
+  authenticated: boolean;
+  agentName?: string;
+  agentVersion?: string;
+  authMethods: AcpAuthMethod[];
+  models: AcpOptionChoice[];
+  thoughtLevels: AcpOptionChoice[];
+  currentModel?: string;
+  currentThoughtLevel?: string;
+  message?: string;
+}
+
+export interface AcpLoginPayload {
+  ok: boolean;
+  authenticated: boolean;
+  methodId: string;
+  authUrl?: string;
+  status: AcpStatusPayload;
+  message: string;
+}
+
 export interface ThemeGroupsPayload {
   groups: ThemeGroupSummary[];
 }
@@ -224,8 +288,6 @@ export interface ThemeAssetPayload {
   colorMode?: "light" | "dark";
   fileName: string;
   groupId: string;
-  // Server payloads are only css/javascript; "json" appears in the
-  // client-built payload for a group's theme.json document.
   language: "css" | "javascript" | "json";
   raw: string;
   type: "css" | "js";
@@ -426,6 +488,50 @@ export const api = {
     return request<AiConnectionTestPayload>("/api/ai/test", {
       method: "POST",
       body: JSON.stringify(raw !== undefined ? { raw } : {})
+    });
+  },
+  getOpenCodeGoAuthStatus() {
+    return request<OpenCodeGoAuthStatus>("/api/ai/opencode-go/auth/status");
+  },
+  startOpenCodeGoAuth() {
+    return request<OpenCodeGoAuthStatus>("/api/ai/opencode-go/auth/start", {
+      method: "POST"
+    });
+  },
+  pollOpenCodeGoAuth() {
+    return request<{ state: "pending" | "connected"; auth: OpenCodeGoAuthStatus }>(
+      "/api/ai/opencode-go/auth/poll",
+      {
+        method: "POST"
+      }
+    );
+  },
+  selectOpenCodeGoOrg(orgId: string) {
+    return request<OpenCodeGoAuthStatus>("/api/ai/opencode-go/auth/org", {
+      method: "POST",
+      body: JSON.stringify({ orgId })
+    });
+  },
+  logoutOpenCodeGoAuth() {
+    return request<OpenCodeGoAuthStatus>("/api/ai/opencode-go/auth/logout", {
+      method: "POST"
+    });
+  },
+  listOpenCodeGoModels() {
+    return request<{ models: OpenCodeGoModelItem[]; source: "live" | "fallback" }>(
+      "/api/ai/opencode-go/models"
+    );
+  },
+  getAntigravityAcpStatus(input?: { acpCommand?: string; acpArgs?: string[] }) {
+    return request<AcpStatusPayload>("/api/ai/acp/status", {
+      method: "POST",
+      body: JSON.stringify(input ?? {})
+    });
+  },
+  loginAntigravityAcp(input?: { methodId?: string; acpCommand?: string; acpArgs?: string[] }) {
+    return request<AcpLoginPayload>("/api/ai/acp/login", {
+      method: "POST",
+      body: JSON.stringify(input ?? {})
     });
   },
   getMarkdownBlockConfig() {

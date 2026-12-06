@@ -2781,3 +2781,206 @@ a {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* --- AI OAuth Browser Linking & Task-Specific Thinking Level Controls --- */
+
+.ai-provider-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ai-oauth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--m3-radius-md);
+  background: var(--wb-bg-elevated);
+  border: 1px solid var(--wb-border);
+}
+
+.ai-oauth-card__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ai-oauth-card__header strong {
+  display: block;
+  font-size: 0.84rem;
+  color: var(--wb-foreground);
+  margin-bottom: 4px;
+}
+
+.ai-oauth-card__header p,
+.ai-oauth-hint {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--wb-foreground-muted);
+  line-height: 1.4;
+}
+
+.ai-oauth-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ai-oauth-account-info {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  color: var(--wb-foreground-muted);
+}
+
+.ai-oauth-account-info strong {
+  color: var(--wb-foreground);
+}
+
+.ai-oauth-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ai-device-code-banner {
+  padding: 11px 12px;
+  border-radius: var(--m3-radius-sm);
+  background: var(--wb-selection-bg);
+  border: 1px solid var(--wb-selection-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-device-code-banner__left {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.76rem;
+  color: var(--wb-foreground);
+}
+
+.ai-device-code-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ai-user-code {
+  padding: 5px 12px;
+  border-radius: var(--m3-radius-xs);
+  background: var(--wb-bg);
+  border: 1px solid var(--wb-accent);
+  color: var(--wb-accent);
+  font-family: var(--wb-font-mono);
+  font-size: 0.96rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+.ai-combo-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(150px, 1fr);
+  gap: 8px;
+}
+
+.ai-field-span-full {
+  grid-column: 1 / -1;
+}
+
+.ai-thinking-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 4px;
+  border-top: 1px solid var(--wb-border-subtle, var(--wb-border));
+}
+
+.ai-thinking-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.ai-thinking-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 13px;
+  border-radius: var(--m3-radius-md);
+  background: var(--wb-bg-elevated);
+  border: 1px solid var(--wb-border-subtle, var(--wb-border));
+}
+
+.ai-thinking-card__title {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ai-thinking-card__title strong {
+  font-size: 0.81rem;
+  color: var(--wb-foreground);
+}
+
+.ai-thinking-card__title span {
+  font-size: 0.71rem;
+  color: var(--wb-foreground-muted);
+  line-height: 1.35;
+}
+
+.ai-thinking-pills {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--m3-radius-pill);
+  background: var(--wb-bg);
+  border: 1px solid var(--wb-border);
+}
+
+.ai-thinking-pill {
+  border: none;
+  border-radius: var(--m3-radius-pill);
+  background: transparent;
+  color: var(--wb-foreground-muted);
+  padding: 5px 6px;
+  font-size: 0.73rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--m3-ease-standard),
+    color 140ms var(--m3-ease-standard),
+    box-shadow 140ms var(--m3-ease-standard);
+}
+
+.ai-thinking-pill:hover {
+  color: var(--wb-foreground);
+  background: var(--wb-bg-hover);
+}
+
+.ai-thinking-pill.is-active {
+  background: var(--wb-accent);
+  color: var(--wb-on-accent, #15161e);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+}
+
+.ai-token-limit-row {
+  max-width: 420px;
+}
+
+@media (max-width: 720px) {
+  .ai-combo-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

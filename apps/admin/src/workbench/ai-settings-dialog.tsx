@@ -37,9 +37,9 @@ const PROVIDER_PRESETS: Array<{
 }> = [
   {
     id: "opencode-go",
-    title: "OpenCode Go",
-    badge: "Browser OAuth",
-    subtitle: "浏览器一键关联 OpenCode Go 订阅（无需 API Key，自动刷新 OAuth 会话与可用模型）",
+    title: "OpenCode Go Subscription",
+    badge: "Go 订阅 OAuth",
+    subtitle: "浏览器关联 OpenCode Go 订阅工作区（自动鉴别 Personal 按量账号与 Go 订阅，无需 API Key）",
     defaultBaseUrl: DEFAULT_OPENCODE_GO_URL,
     placeholderModel: "glm-5.3-flash"
   },
@@ -55,7 +55,7 @@ const PROVIDER_PRESETS: Array<{
     id: "antigravity-acp",
     title: "Antigravity ACP",
     badge: "Google OAuth",
-    subtitle: "通过本地 Antigravity CLI（agy acp）浏览器登录 Google 账号（无需 API Key）",
+    subtitle: "连接本地 Antigravity CLI（自动兼容 1.5+ 原生 ACP 与 1.4 无头模式，无需 API Key）",
     defaultBaseUrl: "acp://agy",
     placeholderModel: ""
   }
@@ -83,6 +83,7 @@ export function AiSettingsDialog({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<AiConnectionTestPayload | null>(null);
 
   const [enabled, setEnabled] = useState(initialPayload?.value.enabled ?? false);
@@ -121,9 +122,10 @@ export function AiSettingsDialog({
   const [goModels, setGoModels] = useState<OpenCodeGoModelItem[]>([]);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Antigravity ACP OAuth / discovery state
+  // Antigravity ACP / CLI discovery state
   const [acpStatus, setAcpStatus] = useState<AcpStatusPayload | null>(null);
   const [acpBusy, setAcpBusy] = useState(false);
+  const [acpUpgrading, setAcpUpgrading] = useState(false);
   const [selectedAcpAuthMethod, setSelectedAcpAuthMethod] = useState("oauth-personal");
 
   const pollTimerRef = useRef<number | null>(null);
@@ -202,7 +204,11 @@ export function AiSettingsDialog({
           if (cancelled) {
             return;
           }
-          setGoAuth(status);
+          setGoAuth(
+            catalog.subscriptionStatus && !status.subscriptionStatus
+              ? { ...status, subscriptionStatus: catalog.subscriptionStatus }
+              : status
+          );
           setGoModels(catalog.models);
           setModel((prev) => prev.trim() || catalog.models[0]?.id || "glm-5.3-flash");
         })
@@ -256,7 +262,9 @@ export function AiSettingsDialog({
         }
         setGoAuth(result.auth);
         if (result.state === "connected") {
-          setEnabled(true);
+          if (result.auth.subscriptionStatus !== "personal-only") {
+            setEnabled(true);
+          }
           const catalog = await api.listOpenCodeGoModels();
           if (!cancelled) {
             setGoModels(catalog.models);
@@ -286,6 +294,7 @@ export function AiSettingsDialog({
   const handleRefreshAcpStatus = async () => {
     setAcpBusy(true);
     setError(null);
+    setInfoNotice(null);
     try {
       const status = await api.getAntigravityAcpStatus({
         acpCommand: acpCommand.trim() || "agy",
@@ -303,6 +312,7 @@ export function AiSettingsDialog({
     setProvider(nextProvider);
     setTestResult(null);
     setError(null);
+    setInfoNotice(null);
     const preset = PROVIDER_PRESETS.find((item) => item.id === nextProvider);
     if (!preset) {
       return;
@@ -324,6 +334,7 @@ export function AiSettingsDialog({
   const handleStartOpenCodeGoAuth = async () => {
     setGoAuthBusy(true);
     setError(null);
+    setInfoNotice(null);
     const popup = window.open("about:blank", "_blank");
     try {
       const status = await api.startOpenCodeGoAuth();
@@ -351,6 +362,7 @@ export function AiSettingsDialog({
   const handleLogoutOpenCodeGo = async () => {
     setGoAuthBusy(true);
     setError(null);
+    setInfoNotice(null);
     try {
       const status = await api.logoutOpenCodeGoAuth();
       setGoAuth(status);
@@ -364,9 +376,12 @@ export function AiSettingsDialog({
   const handleSelectOpenCodeOrg = async (orgId: string) => {
     setGoAuthBusy(true);
     setError(null);
+    setInfoNotice(null);
     try {
       const status = await api.selectOpenCodeGoOrg(orgId);
       setGoAuth(status);
+      const catalog = await api.listOpenCodeGoModels();
+      setGoModels(catalog.models);
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {
@@ -377,6 +392,7 @@ export function AiSettingsDialog({
   const handleLoginAntigravityAcp = async () => {
     setAcpBusy(true);
     setError(null);
+    setInfoNotice(null);
     try {
       const result = await api.loginAntigravityAcp({
         methodId: selectedAcpAuthMethod,
@@ -390,10 +406,31 @@ export function AiSettingsDialog({
       if (result.authenticated) {
         setEnabled(true);
       }
+      if (result.message) {
+        setInfoNotice(result.message);
+      }
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {
       setAcpBusy(false);
+    }
+  };
+
+  const handleUpgradeAntigravityCli = async () => {
+    setAcpUpgrading(true);
+    setError(null);
+    setInfoNotice(null);
+    try {
+      const result = await api.upgradeAntigravityAcp({
+        acpCommand: acpCommand.trim() || "agy",
+        acpArgs: parsedAcpArgs.length > 0 ? parsedAcpArgs : ["acp"]
+      });
+      applyAcpStatusPayload(result.status);
+      setInfoNotice(result.message);
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setAcpUpgrading(false);
     }
   };
 
@@ -428,6 +465,7 @@ export function AiSettingsDialog({
   const handleTestConnection = async () => {
     setTesting(true);
     setError(null);
+    setInfoNotice(null);
     setTestResult(null);
     try {
       const raw = buildSerializedConfig();
@@ -457,6 +495,39 @@ export function AiSettingsDialog({
   };
 
   const activePreset = PROVIDER_PRESETS.find((item) => item.id === provider);
+
+  const renderGoBadge = () => {
+    if (!goAuth?.connected) {
+      return <span className="status-badge draft">未关联 Go 订阅</span>;
+    }
+    if (goAuth.subscriptionStatus === "personal-only") {
+      return <span className="status-badge working">仅 Personal（无 Go 订阅）</span>;
+    }
+    if (goAuth.subscriptionStatus === "go-active") {
+      return <span className="status-badge published">Go 订阅已激活</span>;
+    }
+    return (
+      <span className="status-badge published">
+        {goAuth.source === "local-cli" ? "已复用本机 Go 凭证" : "已关联账号"}
+      </span>
+    );
+  };
+
+  const renderAcpBadge = () => {
+    if (acpBusy || acpUpgrading) {
+      return <span className="status-badge working">{acpUpgrading ? "升级中…" : "检测中…"}</span>;
+    }
+    if (!acpStatus?.installed) {
+      return <span className="status-badge draft">未检测到 CLI</span>;
+    }
+    if (!acpStatus.authenticated) {
+      return <span className="status-badge working">待 Google 登录</span>;
+    }
+    if (acpStatus.runtimeMode === "cli-print") {
+      return <span className="status-badge published">已就绪 · --print 兼容模式</span>;
+    }
+    return <span className="status-badge published">Google OAuth · 原生 ACP</span>;
+  };
 
   return (
     <div
@@ -550,19 +621,35 @@ export function AiSettingsDialog({
                   <div className="ai-oauth-card">
                     <div className="ai-oauth-card__header">
                       <div>
-                        <strong>OpenCode Go 订阅浏览器关联（OAuth 2.0）</strong>
+                        <strong>OpenCode Go 订阅浏览器关联（严格区分 Go 订阅与 Personal）</strong>
                         <p>
-                          无需任何 API Key。点击下方按钮自动跳转浏览器完成 OpenCode Console 授权，工作台会自动轮询并刷新令牌。
+                          无需 API Key。注意：<strong>OpenCode Personal</strong>（个人按量/免费账号 <code>opencode</code>）与{" "}
+                          <strong>OpenCode Go 订阅</strong>（包月订阅 <code>opencode-go</code>）并非同一服务，授权时请选择已开通 Go / Go Plus / Go Teams 订阅的工作区。
                         </p>
                       </div>
-                      <span className={`status-badge ${goAuth?.connected ? "published" : "draft"}`}>
-                        {goAuth?.connected
-                          ? goAuth.source === "local-cli"
-                            ? "已复用本机 CLI 登录态"
-                            : "已关联订阅"
-                          : "未关联账号"}
-                      </span>
+                      {renderGoBadge()}
                     </div>
+
+                    {goAuth?.statusMessage ? (
+                      <p
+                        className={
+                          goAuth.subscriptionStatus === "personal-only"
+                            ? "error-text"
+                            : "ai-oauth-hint"
+                        }
+                      >
+                        {goAuth.statusMessage}
+                      </p>
+                    ) : null}
+
+                    {goAuth?.usage ? (
+                      <p className="ai-oauth-hint">
+                        订阅额度已用：
+                        {goAuth.usage.rolling ? ` 5h 窗口 ${goAuth.usage.rolling.percent}%` : ""}
+                        {goAuth.usage.weekly ? ` · 本周 ${goAuth.usage.weekly.percent}%` : ""}
+                        {goAuth.usage.monthly ? ` · 本月 ${goAuth.usage.monthly.percent}%` : ""}
+                      </p>
+                    ) : null}
 
                     {goAuth?.connected ? (
                       <div className="ai-oauth-meta-row">
@@ -574,7 +661,7 @@ export function AiSettingsDialog({
                           ) : null}
                           {goAuth.orgName || goAuth.orgId ? (
                             <span>
-                              工作区：<strong>{goAuth.orgName ?? goAuth.orgId}</strong>
+                              当前工作区：<strong>{goAuth.orgName ?? goAuth.orgId}</strong>
                             </span>
                           ) : null}
                         </div>
@@ -589,6 +676,11 @@ export function AiSettingsDialog({
                               {goAuth.orgs.map((org) => (
                                 <option key={org.id} value={org.id}>
                                   {org.name}
+                                  {org.hasGoSubscription === true
+                                    ? " [Go 订阅已开通]"
+                                    : org.hasGoSubscription === false
+                                      ? " [仅 Personal · 无 Go 订阅]"
+                                      : ""}
                                 </option>
                               ))}
                             </select>
@@ -599,7 +691,7 @@ export function AiSettingsDialog({
                             disabled={goAuthBusy}
                             onClick={() => void handleStartOpenCodeGoAuth()}
                           >
-                            重新在浏览器关联
+                            重新选择订阅工作区
                           </button>
                           {goAuth.source === "workbench" ? (
                             <button
@@ -629,7 +721,7 @@ export function AiSettingsDialog({
                     {goAuth?.pending ? (
                       <div className="ai-device-code-banner">
                         <div className="ai-device-code-banner__left">
-                          <span>请在打开的浏览器窗口中确认授权码（正在自动检测完成状态…）：</span>
+                          <span>请在打开的浏览器窗口中选择开通了 Go 订阅的工作区并确认授权码：</span>
                           <div className="ai-device-code-row">
                             <code className="ai-user-code">{goAuth.pending.userCode}</code>
                             <button
@@ -662,7 +754,7 @@ export function AiSettingsDialog({
 
                   <div className="ai-field-grid">
                     <label>
-                      <span>订阅可用模型（从目录选择或直接输入模型 ID）</span>
+                      <span>Go 订阅可用模型（自动按模型匹配 Chat / Responses / Anthropic / Gemini 协议与思考等级）</span>
                       <div className="ai-combo-row">
                         <select
                           aria-label="快速选择 OpenCode Go 模型"
@@ -673,7 +765,7 @@ export function AiSettingsDialog({
                             }
                           }}
                         >
-                          <option value="">-- 从 Go 目录选择 ({goModels.length}) --</option>
+                          <option value="">-- 从 Go 订阅目录选择 ({goModels.length}) --</option>
                           {goModels.map((item) => (
                             <option key={item.id} value={item.id}>
                               {item.name} ({item.id})
@@ -688,7 +780,7 @@ export function AiSettingsDialog({
                       </div>
                     </label>
                     <label>
-                      <span>网关地址（默认官方 Go 网关，一般无需修改）</span>
+                      <span>网关地址（默认官方 Go 网关，按模型自动路由子协议）</span>
                       <input
                         value={baseUrl}
                         onChange={(e) => setBaseUrl(e.target.value)}
@@ -702,28 +794,12 @@ export function AiSettingsDialog({
                   <div className="ai-oauth-card">
                     <div className="ai-oauth-card__header">
                       <div>
-                        <strong>Antigravity ACP 本地进程与 Google OAuth 登录</strong>
+                        <strong>Antigravity 本地进程与 Google OAuth 连接</strong>
                         <p>
-                          无需 API Key。通过本地 <code>agy acp</code> 标准 ACP 协议连接并拉起浏览器完成 Google 账号授权，自动同步可用模型与思考等级。
+                          无需 API Key。优先使用 <code>agy acp</code>（1.5+ 原生 JSON-RPC）；若检测到旧版 <code>agy 1.4.x</code>（无 <code>acp</code> 子命令）会自动无缝回退至 <code>agy --print</code> 无头模式。
                         </p>
                       </div>
-                      <span
-                        className={`status-badge ${
-                          acpStatus?.authenticated
-                            ? "published"
-                            : acpStatus?.installed
-                              ? "working"
-                              : "draft"
-                        }`}
-                      >
-                        {acpBusy
-                          ? "检测中…"
-                          : acpStatus?.authenticated
-                            ? "Google OAuth 已就绪"
-                            : acpStatus?.installed
-                              ? "待浏览器登录"
-                              : "未检测到 CLI"}
-                      </span>
+                      {renderAcpBadge()}
                     </div>
 
                     {acpStatus?.message ? (
@@ -741,7 +817,7 @@ export function AiSettingsDialog({
                           aria-label="选择 Antigravity 登录方式"
                           value={selectedAcpAuthMethod}
                           onChange={(e) => setSelectedAcpAuthMethod(e.target.value)}
-                          disabled={acpBusy}
+                          disabled={acpBusy || acpUpgrading}
                         >
                           {acpStatus.authMethods.map((method) => (
                             <option key={method.id} value={method.id}>
@@ -750,28 +826,40 @@ export function AiSettingsDialog({
                           ))}
                         </select>
                       ) : null}
-                      <button
-                        className="action-button primary"
-                        type="button"
-                        disabled={acpBusy}
-                        onClick={() => void handleLoginAntigravityAcp()}
-                      >
-                        {acpBusy ? "正在唤起浏览器登录…" : "在浏览器中登录 Antigravity"}
-                      </button>
+                      {acpStatus?.runtimeMode !== "cli-print" || !acpStatus.authenticated ? (
+                        <button
+                          className="action-button primary"
+                          type="button"
+                          disabled={acpBusy || acpUpgrading}
+                          onClick={() => void handleLoginAntigravityAcp()}
+                        >
+                          {acpBusy ? "正在唤起登录…" : "在浏览器中登录 Antigravity"}
+                        </button>
+                      ) : null}
+                      {acpStatus?.supportsUpgrade ? (
+                        <button
+                          className="action-button accent"
+                          type="button"
+                          disabled={acpBusy || acpUpgrading}
+                          onClick={() => void handleUpgradeAntigravityCli()}
+                        >
+                          {acpUpgrading ? "正在执行 agy update…" : "升级 CLI (agy update)"}
+                        </button>
+                      ) : null}
                       <button
                         className="action-button ghost"
                         type="button"
-                        disabled={acpBusy}
+                        disabled={acpBusy || acpUpgrading}
                         onClick={() => void handleRefreshAcpStatus()}
                       >
-                        刷新 ACP 状态与模型
+                        刷新状态与模型
                       </button>
                     </div>
                   </div>
 
                   <div className="ai-field-grid">
                     <label>
-                      <span>ACP CLI 可执行命令</span>
+                      <span>CLI 可执行命令（默认自动查找 agy / agy.exe）</span>
                       <input
                         value={acpCommand}
                         onChange={(e) => setAcpCommand(e.target.value)}
@@ -779,7 +867,7 @@ export function AiSettingsDialog({
                       />
                     </label>
                     <label>
-                      <span>ACP 启动参数（空格分隔）</span>
+                      <span>ACP 启动参数（1.4 旧版或 agy_acp_server 会自动适配）</span>
                       <input
                         value={acpArgsText}
                         onChange={(e) => setAcpArgsText(e.target.value)}
@@ -787,7 +875,7 @@ export function AiSettingsDialog({
                       />
                     </label>
                     <label className="ai-field-span-full">
-                      <span>模型选择（通过 ACP session/set_config_option 下发，留空则沿用账号默认模型）</span>
+                      <span>模型选择（留空则沿用 Antigravity 账号默认模型）</span>
                       {acpStatus && acpStatus.models.length > 0 ? (
                         <div className="ai-combo-row">
                           <select
@@ -798,7 +886,7 @@ export function AiSettingsDialog({
                             <option value="">-- 使用账号默认模型 --</option>
                             {acpStatus.models.map((item) => (
                               <option key={item.value} value={item.value}>
-                                {item.name}
+                                {item.name} ({item.value})
                               </option>
                             ))}
                           </select>
@@ -925,6 +1013,7 @@ export function AiSettingsDialog({
               </div>
             </div>
 
+            {infoNotice ? <p className="ai-oauth-hint">{infoNotice}</p> : null}
             {error ? <p className="error-text">{error}</p> : null}
             {testResult ? (
               <div className="ai-test-banner">

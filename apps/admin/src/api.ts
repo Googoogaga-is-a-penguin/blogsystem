@@ -208,9 +208,23 @@ export interface AiConnectionTestPayload {
   message: string;
 }
 
+export interface OpenCodeGoUsageWindow {
+  status: string;
+  percent: number;
+  resetsAt?: string;
+}
+
+export interface OpenCodeGoUsageSummary {
+  rolling?: OpenCodeGoUsageWindow;
+  weekly?: OpenCodeGoUsageWindow;
+  monthly?: OpenCodeGoUsageWindow;
+}
+
 export interface OpenCodeGoOrg {
   id: string;
   name: string;
+  hasGoSubscription?: boolean;
+  hasPersonalModels?: boolean;
 }
 
 export interface OpenCodeGoAuthStatus {
@@ -223,6 +237,9 @@ export interface OpenCodeGoAuthStatus {
   scopedOrgId?: string;
   orgs: OpenCodeGoOrg[];
   expiresAt?: number;
+  subscriptionStatus?: "go-active" | "personal-only" | "unknown";
+  statusMessage?: string;
+  usage?: OpenCodeGoUsageSummary;
   pending?: {
     userCode: string;
     verificationUrl: string;
@@ -253,6 +270,9 @@ export interface AcpAuthMethod {
 export interface AcpStatusPayload {
   installed: boolean;
   authenticated: boolean;
+  runtimeMode?: "acp-stdio" | "cli-print";
+  supportsUpgrade?: boolean;
+  resolvedBinary?: string;
   agentName?: string;
   agentVersion?: string;
   authMethods: AcpAuthMethod[];
@@ -268,6 +288,13 @@ export interface AcpLoginPayload {
   authenticated: boolean;
   methodId: string;
   authUrl?: string;
+  status: AcpStatusPayload;
+  message: string;
+}
+
+export interface AcpUpgradePayload {
+  ok: boolean;
+  output: string;
   status: AcpStatusPayload;
   message: string;
 }
@@ -518,9 +545,11 @@ export const api = {
     });
   },
   listOpenCodeGoModels() {
-    return request<{ models: OpenCodeGoModelItem[]; source: "live" | "fallback" }>(
-      "/api/ai/opencode-go/models"
-    );
+    return request<{
+      models: OpenCodeGoModelItem[];
+      source: "live" | "fallback";
+      subscriptionStatus?: "go-active" | "personal-only" | "unknown";
+    }>("/api/ai/opencode-go/models");
   },
   getAntigravityAcpStatus(input?: { acpCommand?: string; acpArgs?: string[] }) {
     return request<AcpStatusPayload>("/api/ai/acp/status", {
@@ -530,6 +559,12 @@ export const api = {
   },
   loginAntigravityAcp(input?: { methodId?: string; acpCommand?: string; acpArgs?: string[] }) {
     return request<AcpLoginPayload>("/api/ai/acp/login", {
+      method: "POST",
+      body: JSON.stringify(input ?? {})
+    });
+  },
+  upgradeAntigravityAcp(input?: { acpCommand?: string; acpArgs?: string[] }) {
+    return request<AcpUpgradePayload>("/api/ai/acp/upgrade", {
       method: "POST",
       body: JSON.stringify(input ?? {})
     });

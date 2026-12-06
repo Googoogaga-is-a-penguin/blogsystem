@@ -10,8 +10,8 @@ import { getSnippetLanguageFromMathPairs } from "./snippet-context";
 
 // Balanced context budget: enough surrounding prose/math for accurate
 // continuations while keeping TTFT low for interactive typing.
-const AI_COMPLETION_PREFIX_CHARS = 900;
-const AI_COMPLETION_SUFFIX_CHARS = 250;
+const AI_COMPLETION_PREFIX_CHARS = 480;
+const AI_COMPLETION_SUFFIX_CHARS = 120;
 
 export interface AiCompletionStatus {
   enabled: boolean;

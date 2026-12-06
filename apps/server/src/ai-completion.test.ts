@@ -305,7 +305,7 @@ test("completeAiInline and proofreadAiParagraph send distinct thinking levels an
     assert.equal(capturedBodies.length, 2);
     assert.equal("temperature" in capturedBodies[0], false);
     assert.equal(capturedBodies[0].reasoning_effort, "none");
-    assert.equal(capturedBodies[0].max_completion_tokens, 128);
+    assert.equal(capturedBodies[0].max_completion_tokens, 96);
     assert.deepEqual(capturedBodies[0].stop, ["\n\n"]);
 
     assert.equal("temperature" in capturedBodies[1], false);

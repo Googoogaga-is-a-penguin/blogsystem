@@ -435,19 +435,21 @@ interface PromptPair {
   user: string;
   stopSequences?: string[];
   maxTokensOverride?: number;
+  maxTokensCap?: number;
 }
 
 function buildAiCompletionPrompt(input: AiInlineCompletionInput): PromptPair {
   const languageHint =
     input.language === "latex"
-      ? "光标当前处于 LaTeX 数学环境中。"
-      : "光标当前处于 Markdown 文本中。";
+      ? "当前处于 LaTeX 数学环境。"
+      : "当前处于 Markdown 正文。";
 
   return {
     system:
-      "你是 Markdown+LaTeX 写作编辑器的 inline 补全引擎,只返回要插入到 <cursor/> 处的文本,不要解释、不要代码围栏、不要重复已存在的文本;优先补全 LaTeX 环境(\\begin/\\end 配对)、数学语法、tikzcd 交换图",
+      "你是 Markdown+LaTeX 编辑器行内补全引擎。仅输出要插入到 <cursor/> 处的简短续写（优先补全当前半句、句子或当前 LaTeX 表达式/环境配对，通常 5~40 字），禁止解释、禁止代码围栏、禁止重复已有前后文。",
     user: `${languageHint}\n<prefix>${input.prefix}</prefix><cursor/><suffix>${input.suffix}</suffix>`,
-    stopSequences: ["\n\n"]
+    stopSequences: ["\n\n"],
+    maxTokensCap: 96
   };
 }
 
@@ -530,25 +532,27 @@ function buildOpenCodeGoUpstreamRequest(
   thinkingLevel: AiThinkingLevel,
   credentials: { accessToken: string; orgId?: string; scopedOrgId?: string }
 ): UpstreamRequest {
-  const baseMaxTokens = Math.max(settings.maxTokens, prompt.maxTokensOverride ?? 0);
+  const uncappedBase = Math.max(settings.maxTokens, prompt.maxTokensOverride ?? 0);
+  const baseMaxTokens =
+    prompt.maxTokensCap !== undefined ? Math.min(uncappedBase, prompt.maxTokensCap) : uncappedBase;
   const target = resolveOpenCodeGoGatewayTarget(settings.baseUrl, settings.model);
   const effort = mapThinkingLevelForOpenCodeGoModel(target.wireModelId, thinkingLevel);
 
-  // Reserve extra tokens whenever reasoning is active (either via `thinkingLevel !== "none"`
-  // or on thinking-only models where `effort` clamped `"none"` to `"low"` / `"high"` / `"max"`
-  // or fixed-reasoning models like `mimo-v2.6-*` / `minimax-m3`).
+  // Reserve extra tokens when reasoning is active, but keep inline-completion reserve tight
+  // (256 tokens) when the user requested `none` so thinking-only models don't stall for seconds.
   const modelAlwaysReasons =
     Boolean(effort && effort !== "none") ||
     (target.spec?.reasoning === true && !target.spec?.toggleReasoning && effort !== "none");
-  const effectiveReserveLevel: AiThinkingLevel =
+  const reserve =
     thinkingLevel !== "none"
-      ? thinkingLevel
+      ? computeThinkingTokenReserve(thinkingLevel)
       : modelAlwaysReasons
-        ? effort === "max"
-          ? "high"
-          : "medium"
-        : "none";
-  const reserve = computeThinkingTokenReserve(effectiveReserveLevel);
+        ? prompt.maxTokensCap !== undefined
+          ? 256
+          : effort === "max"
+            ? 1024
+            : 512
+        : 0;
   const maxTokens = baseMaxTokens + reserve;
 
   // Official OpenCode Go client headers:
@@ -701,7 +705,9 @@ function buildStandardHttpUpstreamRequest(
   prompt: PromptPair,
   thinkingLevel: AiThinkingLevel
 ): UpstreamRequest {
-  const baseMaxTokens = Math.max(settings.maxTokens, prompt.maxTokensOverride ?? 0);
+  const uncappedBase = Math.max(settings.maxTokens, prompt.maxTokensOverride ?? 0);
+  const baseMaxTokens =
+    prompt.maxTokensCap !== undefined ? Math.min(uncappedBase, prompt.maxTokensCap) : uncappedBase;
   const reserve = computeThinkingTokenReserve(thinkingLevel);
   const maxTokens = baseMaxTokens + reserve;
   const model = settings.model.trim();

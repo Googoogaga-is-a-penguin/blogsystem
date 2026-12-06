@@ -138,7 +138,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     efforts: ["low", "high", "max"],
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: true
+    systemUpdates: true,
+    toggleReasoning: true
   },
   {
     id: "glm-5.4",
@@ -147,7 +148,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     efforts: ["low", "high", "max"],
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: true
+    systemUpdates: true,
+    toggleReasoning: true
   },
   {
     id: "glm-5.3",
@@ -156,7 +158,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     efforts: ["low", "high", "max"],
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: true
+    systemUpdates: true,
+    toggleReasoning: true
   },
   {
     id: "deepseek-v4.1-flash",
@@ -165,7 +168,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     efforts: ["low", "high", "max"],
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: true
+    systemUpdates: true,
+    toggleReasoning: true
   },
   {
     id: "deepseek-v4-pro",
@@ -183,7 +187,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     efforts: ["max"],
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: true
+    systemUpdates: true,
+    toggleReasoning: true
   },
   {
     id: "kimi-k3.1-pro",
@@ -192,7 +197,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     efforts: ["low", "high", "max"],
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: false
+    systemUpdates: false,
+    toggleReasoning: true
   },
   {
     id: "minimax-m3.1-flash",
@@ -201,7 +207,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     efforts: ["low", "medium", "high", "xhigh", "max"],
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: true
+    systemUpdates: true,
+    toggleReasoning: true
   },
   {
     id: "minimax-m4",
@@ -210,7 +217,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     efforts: ["low", "medium", "high", "xhigh", "max"],
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: false
+    systemUpdates: false,
+    toggleReasoning: true
   },
   {
     id: "minimax-m3",
@@ -228,7 +236,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     reasoning: true,
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: true
+    systemUpdates: true,
+    toggleReasoning: true
   },
   {
     id: "mimo-v2.6-pro",
@@ -236,7 +245,8 @@ export const GO_FALLBACK_MODELS: readonly OpenCodeGoModelDescriptor[] = [
     reasoning: true,
     recommendedProtocol: "openai-chat",
     baseUrl: "https://opencode.ai/inference/go/openai/v1",
-    systemUpdates: true
+    systemUpdates: true,
+    toggleReasoning: true
   },
   {
     id: "qwen3.8-flash",
@@ -1680,6 +1690,14 @@ export function mapThinkingLevelForOpenCodeGoModel(
 ): string | undefined {
   const spec = getOpenCodeGoModelSpec(wireModelId);
   if (spec) {
+    // OpenCode Go honors explicit `reasoning_effort: "none"` (0 reasoning tokens)
+    // whenever `capabilities.reasoning.toggle` is true or `"none"` is in `efforts`.
+    // Leaving `reasoning_effort` unset or falling back to `"low"`/`"max"` keeps thinking ON.
+    if (level === "none") {
+      if (spec.toggleReasoning || spec.efforts?.includes("none")) {
+        return "none";
+      }
+    }
     if (!spec.efforts || spec.efforts.length === 0) {
       return undefined;
     }
@@ -1700,6 +1718,9 @@ export function mapThinkingLevelForOpenCodeGoModel(
   }
 
   // Unknown future model ID fallback heuristics:
+  if (level === "none") {
+    return "none";
+  }
   const id = wireModelId.toLowerCase();
   if (id.startsWith("mimo-") || id.startsWith("step-") || id.startsWith("longcat-")) {
     return undefined;
@@ -1713,7 +1734,7 @@ export function mapThinkingLevelForOpenCodeGoModel(
     return "max";
   }
   if (id.startsWith("hy4")) {
-    return level === "none" ? "none" : "high";
+    return "high";
   }
   if (level === "xhigh") {
     return "high";

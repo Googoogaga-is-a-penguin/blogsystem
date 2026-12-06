@@ -9,6 +9,7 @@ import {
 
 import {
   buildAiCompletionRequestInput,
+  getAiCompletionLimits,
   isAiInlineCompletionEnabled,
   requestAiCompletionText
 } from "../../ai-inline-completion";
@@ -30,7 +31,6 @@ import { isCmImeActive, onCmImeSettled } from "./cm-ime-guard";
  *   full IME composition guard so ghost dispatches never race Windows TSF.
  */
 
-const AI_GHOST_DEBOUNCE_MS = 320;
 
 export interface AiGhostSuggestion {
   from: number;
@@ -251,7 +251,7 @@ const aiGhostRequestListener = EditorView.updateListener.of((update) => {
         return;
       }
       void requestAiGhost(update.view);
-    }, AI_GHOST_DEBOUNCE_MS)
+    }, getAiCompletionLimits().inlineDebounceMs)
   );
 });
 

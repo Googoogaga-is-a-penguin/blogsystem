@@ -1,4 +1,7 @@
-import type { AiCompletionProvider } from "@blog-system/content-core";
+import {
+  DEFAULT_AI_COMPLETION_LIMITS,
+  type AiCompletionProvider
+} from "@blog-system/content-core";
 
 import {
   api,
@@ -8,10 +11,15 @@ import {
 import { getCachedMathPairs } from "./markdown-math-scanner";
 import { getSnippetLanguageFromMathPairs } from "./snippet-context";
 
-// Balanced context budget: enough surrounding prose/math for accurate
-// continuations while keeping TTFT low for interactive typing.
-const AI_COMPLETION_PREFIX_CHARS = 480;
-const AI_COMPLETION_SUFFIX_CHARS = 120;
+export interface AiCompletionLimits {
+  inlinePrefixChars: number;
+  inlineSuffixChars: number;
+  inlineDebounceMs: number;
+  proofreadContextChars: number;
+  proofreadMaxParagraphChars: number;
+  proofreadIdleDebounceMs: number;
+  proofreadExitDebounceMs: number;
+}
 
 export interface AiCompletionStatus {
   enabled: boolean;
@@ -20,6 +28,7 @@ export interface AiCompletionStatus {
   baseUrl: string;
   inlineCompletion: boolean;
   autoProofread: boolean;
+  limits: AiCompletionLimits;
 }
 
 export interface AiCompletionRequestInput {
@@ -34,13 +43,24 @@ export interface AiProofreadRequestInput {
   contextAfter?: string;
 }
 
+const DEFAULT_LIMITS: AiCompletionLimits = {
+  inlinePrefixChars: DEFAULT_AI_COMPLETION_LIMITS.inlinePrefixChars,
+  inlineSuffixChars: DEFAULT_AI_COMPLETION_LIMITS.inlineSuffixChars,
+  inlineDebounceMs: DEFAULT_AI_COMPLETION_LIMITS.inlineDebounceMs,
+  proofreadContextChars: DEFAULT_AI_COMPLETION_LIMITS.proofreadContextChars,
+  proofreadMaxParagraphChars: DEFAULT_AI_COMPLETION_LIMITS.proofreadMaxParagraphChars,
+  proofreadIdleDebounceMs: DEFAULT_AI_COMPLETION_LIMITS.proofreadIdleDebounceMs,
+  proofreadExitDebounceMs: DEFAULT_AI_COMPLETION_LIMITS.proofreadExitDebounceMs
+};
+
 const DISABLED_STATUS: AiCompletionStatus = {
   enabled: false,
   provider: "openai",
   model: "",
   baseUrl: "",
   inlineCompletion: false,
-  autoProofread: false
+  autoProofread: false,
+  limits: DEFAULT_LIMITS
 };
 
 let cachedStatus: AiCompletionStatus | null = null;
@@ -71,7 +91,26 @@ export function applyAiCompletionPayload(payload: AiCompletionConfigPayload): Ai
     model: payload.status.model,
     baseUrl: payload.status.baseUrl,
     inlineCompletion: payload.status.enabled && payload.value.inlineCompletion !== false,
-    autoProofread: payload.status.enabled && payload.value.autoProofread !== false
+    autoProofread: payload.status.enabled && payload.value.autoProofread !== false,
+    limits: {
+      inlinePrefixChars:
+        payload.value.inlinePrefixChars ?? DEFAULT_AI_COMPLETION_LIMITS.inlinePrefixChars,
+      inlineSuffixChars:
+        payload.value.inlineSuffixChars ?? DEFAULT_AI_COMPLETION_LIMITS.inlineSuffixChars,
+      inlineDebounceMs:
+        payload.value.inlineDebounceMs ?? DEFAULT_AI_COMPLETION_LIMITS.inlineDebounceMs,
+      proofreadContextChars:
+        payload.value.proofreadContextChars ?? DEFAULT_AI_COMPLETION_LIMITS.proofreadContextChars,
+      proofreadMaxParagraphChars:
+        payload.value.proofreadMaxParagraphChars ??
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadMaxParagraphChars,
+      proofreadIdleDebounceMs:
+        payload.value.proofreadIdleDebounceMs ??
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadIdleDebounceMs,
+      proofreadExitDebounceMs:
+        payload.value.proofreadExitDebounceMs ??
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadExitDebounceMs
+    }
   };
   lastRefreshFailedAt = null;
   notifyStatusListeners();
@@ -135,14 +174,19 @@ export function isAiAutoProofreadEnabled(): boolean {
  * integrations: prefix/suffix around the caret plus markdown vs latex language
  * derived from the cached math pairs.
  */
+export function getAiCompletionLimits(): AiCompletionLimits {
+  return cachedStatus?.limits ?? DEFAULT_LIMITS;
+}
+
 export function buildAiCompletionRequestInput(
   fullText: string,
   offset: number,
   lineNumber: number,
   column: number
 ): AiCompletionRequestInput {
-  const prefixStartOffset = Math.max(0, offset - AI_COMPLETION_PREFIX_CHARS);
-  const suffixEndOffset = Math.min(fullText.length, offset + AI_COMPLETION_SUFFIX_CHARS);
+  const limits = getAiCompletionLimits();
+  const prefixStartOffset = Math.max(0, offset - limits.inlinePrefixChars);
+  const suffixEndOffset = Math.min(fullText.length, offset + limits.inlineSuffixChars);
   return {
     prefix: fullText.slice(prefixStartOffset, offset),
     suffix: fullText.slice(offset, suffixEndOffset),

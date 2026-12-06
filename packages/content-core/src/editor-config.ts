@@ -93,6 +93,18 @@ export const AI_THINKING_LEVEL_VALUES = ["none", "low", "medium", "high", "xhigh
 
 export type AiThinkingLevel = (typeof AI_THINKING_LEVEL_VALUES)[number];
 
+export const DEFAULT_AI_COMPLETION_LIMITS = {
+  maxTokens: 128,
+  proofreadMaxTokens: 512,
+  inlinePrefixChars: 480,
+  inlineSuffixChars: 120,
+  inlineDebounceMs: 320,
+  proofreadContextChars: 240,
+  proofreadMaxParagraphChars: 3500,
+  proofreadIdleDebounceMs: 1800,
+  proofreadExitDebounceMs: 260
+} as const;
+
 export interface AiCompletionConfig {
   enabled: boolean;
   baseUrl: string;
@@ -105,6 +117,14 @@ export interface AiCompletionConfig {
   acpCommand?: string;
   acpArgs?: string[];
   maxTokens?: number;
+  proofreadMaxTokens?: number;
+  inlinePrefixChars?: number;
+  inlineSuffixChars?: number;
+  inlineDebounceMs?: number;
+  proofreadContextChars?: number;
+  proofreadMaxParagraphChars?: number;
+  proofreadIdleDebounceMs?: number;
+  proofreadExitDebounceMs?: number;
   completionThinkingLevel?: AiThinkingLevel;
   proofreadThinkingLevel?: AiThinkingLevel;
 }
@@ -157,6 +177,14 @@ export const aiCompletionConfigSchema = {
       items: { type: "string" }
     },
     maxTokens: { type: "number" },
+    proofreadMaxTokens: { type: "number" },
+    inlinePrefixChars: { type: "number" },
+    inlineSuffixChars: { type: "number" },
+    inlineDebounceMs: { type: "number" },
+    proofreadContextChars: { type: "number" },
+    proofreadMaxParagraphChars: { type: "number" },
+    proofreadIdleDebounceMs: { type: "number" },
+    proofreadExitDebounceMs: { type: "number" },
     completionThinkingLevel: {
       type: "string",
       enum: ["none", "low", "medium", "high", "xhigh"]
@@ -223,16 +251,51 @@ export function normalizeAiCompletionConfig(value: unknown): AiCompletionConfig 
     normalized.acpArgs = [...source.acpArgs];
   }
 
+  const normalizeThinkingAlias = (raw: unknown): AiThinkingLevel | null => {
+    if (isAiThinkingLevel(raw)) {
+      return raw;
+    }
+    if (typeof raw === "string") {
+      const lowered = raw.trim().toLowerCase();
+      if (lowered === "off" || lowered === "disabled") {
+        return "none";
+      }
+      if (isAiThinkingLevel(lowered)) {
+        return lowered;
+      }
+    }
+    return null;
+  };
+
   if (typeof source.maxTokens === "number" && Number.isFinite(source.maxTokens)) {
     normalized.maxTokens = source.maxTokens;
   }
 
-  if (isAiThinkingLevel(source.completionThinkingLevel)) {
-    normalized.completionThinkingLevel = source.completionThinkingLevel;
+  const optionalLimitKeys = [
+    "proofreadMaxTokens",
+    "inlinePrefixChars",
+    "inlineSuffixChars",
+    "inlineDebounceMs",
+    "proofreadContextChars",
+    "proofreadMaxParagraphChars",
+    "proofreadIdleDebounceMs",
+    "proofreadExitDebounceMs"
+  ] as const;
+  for (const key of optionalLimitKeys) {
+    const rawVal = source[key];
+    if (typeof rawVal === "number" && Number.isFinite(rawVal) && rawVal >= 0) {
+      normalized[key] = Math.round(rawVal);
+    }
   }
 
-  if (isAiThinkingLevel(source.proofreadThinkingLevel)) {
-    normalized.proofreadThinkingLevel = source.proofreadThinkingLevel;
+  const normalizedCompletionThinking = normalizeThinkingAlias(source.completionThinkingLevel);
+  if (normalizedCompletionThinking) {
+    normalized.completionThinkingLevel = normalizedCompletionThinking;
+  }
+
+  const normalizedProofreadThinking = normalizeThinkingAlias(source.proofreadThinkingLevel);
+  if (normalizedProofreadThinking) {
+    normalized.proofreadThinkingLevel = normalizedProofreadThinking;
   }
 
   return normalized;

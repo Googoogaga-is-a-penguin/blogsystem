@@ -18,6 +18,7 @@ import {
 
 import type { AiProofreadIssue } from "../../api";
 import {
+  getAiCompletionLimits,
   isAiAutoProofreadEnabled,
   requestAiParagraphProofread
 } from "../../ai-inline-completion";
@@ -48,11 +49,7 @@ import {
  *    reports for the same `(original => replacement)` pair.
  */
 
-const IDLE_PROOFREAD_DEBOUNCE_MS = 1800;
-const EXIT_PARAGRAPH_DEBOUNCE_MS = 260;
 const MIN_PARAGRAPH_NON_WS_CHARS = 8;
-const MAX_PARAGRAPH_CHARS = 3500;
-const CONTEXT_WINDOW_CHARS = 240;
 const CARD_VERTICAL_GAP_PX = 8;
 
 export interface MarkdownParagraphBlock {
@@ -639,7 +636,7 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
         if (target) {
           void this.scanParagraph(target, false);
         }
-      }, IDLE_PROOFREAD_DEBOUNCE_MS);
+      }, getAiCompletionLimits().proofreadIdleDebounceMs);
     }
 
     private scheduleExitScan(paragraph: MarkdownParagraphBlock): void {
@@ -664,7 +661,7 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
         if (fresh) {
           void this.scanParagraph(fresh, false);
         }
-      }, EXIT_PARAGRAPH_DEBOUNCE_MS);
+      }, getAiCompletionLimits().proofreadExitDebounceMs);
     }
 
     private async scanParagraph(paragraph: MarkdownParagraphBlock, force: boolean): Promise<void> {
@@ -672,7 +669,8 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
         return;
       }
       const nonWsLength = paragraph.text.replace(/\s+/g, "").length;
-      if (nonWsLength < MIN_PARAGRAPH_NON_WS_CHARS || paragraph.text.length > MAX_PARAGRAPH_CHARS) {
+      const limits = getAiCompletionLimits();
+      if (nonWsLength < MIN_PARAGRAPH_NON_WS_CHARS || paragraph.text.length > limits.proofreadMaxParagraphChars) {
         return;
       }
 
@@ -697,11 +695,11 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
 
       const docSnapshot = this.view.state.doc;
       const fullText = docSnapshot.toString();
-      const contextBefore = fullText.slice(Math.max(0, paragraph.from - CONTEXT_WINDOW_CHARS), paragraph.from);
-      const contextAfter = fullText.slice(
+      const contextBefore = limits.proofreadContextChars > 0 ? fullText.slice(Math.max(0, paragraph.from - limits.proofreadContextChars), paragraph.from) : "";
+      const contextAfter = limits.proofreadContextChars > 0 ? fullText.slice(
         paragraph.to,
-        Math.min(fullText.length, paragraph.to + CONTEXT_WINDOW_CHARS)
-      );
+        Math.min(fullText.length, paragraph.to + limits.proofreadContextChars)
+      ) : "";
 
       try {
         const rawIssues = await requestAiParagraphProofread(

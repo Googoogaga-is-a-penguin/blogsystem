@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  DEFAULT_AI_COMPLETION_LIMITS,
   getErrorMessage,
   type AiCompletionConfig,
   type AiCompletionProvider,
@@ -57,7 +58,7 @@ const THINKING_LEVEL_OPTIONS: Array<{
   value: AiThinkingLevel;
   label: string;
 }> = [
-  { value: "none", label: "None" },
+  { value: "none", label: "Off" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Med" },
   { value: "high", label: "High" },
@@ -99,7 +100,51 @@ export function AiSettingsDialog({
   const [acpArgsText, setAcpArgsText] = useState(
     (initialPayload?.value.acpArgs ?? ["acp"]).join(" ")
   );
-  const [maxTokens, setMaxTokens] = useState(String(initialPayload?.value.maxTokens ?? 128));
+  const [maxTokens, setMaxTokens] = useState(
+    String(initialPayload?.value.maxTokens ?? DEFAULT_AI_COMPLETION_LIMITS.maxTokens)
+  );
+  const [proofreadMaxTokens, setProofreadMaxTokens] = useState(
+    String(
+      initialPayload?.value.proofreadMaxTokens ?? DEFAULT_AI_COMPLETION_LIMITS.proofreadMaxTokens
+    )
+  );
+  const [inlinePrefixChars, setInlinePrefixChars] = useState(
+    String(
+      initialPayload?.value.inlinePrefixChars ?? DEFAULT_AI_COMPLETION_LIMITS.inlinePrefixChars
+    )
+  );
+  const [inlineSuffixChars, setInlineSuffixChars] = useState(
+    String(
+      initialPayload?.value.inlineSuffixChars ?? DEFAULT_AI_COMPLETION_LIMITS.inlineSuffixChars
+    )
+  );
+  const [inlineDebounceMs, setInlineDebounceMs] = useState(
+    String(initialPayload?.value.inlineDebounceMs ?? DEFAULT_AI_COMPLETION_LIMITS.inlineDebounceMs)
+  );
+  const [proofreadContextChars, setProofreadContextChars] = useState(
+    String(
+      initialPayload?.value.proofreadContextChars ??
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadContextChars
+    )
+  );
+  const [proofreadMaxParagraphChars, setProofreadMaxParagraphChars] = useState(
+    String(
+      initialPayload?.value.proofreadMaxParagraphChars ??
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadMaxParagraphChars
+    )
+  );
+  const [proofreadIdleDebounceMs, setProofreadIdleDebounceMs] = useState(
+    String(
+      initialPayload?.value.proofreadIdleDebounceMs ??
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadIdleDebounceMs
+    )
+  );
+  const [proofreadExitDebounceMs, setProofreadExitDebounceMs] = useState(
+    String(
+      initialPayload?.value.proofreadExitDebounceMs ??
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadExitDebounceMs
+    )
+  );
   const [completionThinkingLevel, setCompletionThinkingLevel] = useState<AiThinkingLevel>(
     initialPayload?.value.completionThinkingLevel ?? "none"
   );
@@ -151,7 +196,45 @@ export function AiSettingsDialog({
         setApiKey(payload.value.apiKey ?? "");
         setAcpCommand(payload.value.acpCommand ?? "agy");
         setAcpArgsText((payload.value.acpArgs ?? ["acp"]).join(" "));
-        setMaxTokens(String(payload.value.maxTokens ?? 128));
+        setMaxTokens(String(payload.value.maxTokens ?? DEFAULT_AI_COMPLETION_LIMITS.maxTokens));
+        setProofreadMaxTokens(
+          String(
+            payload.value.proofreadMaxTokens ?? DEFAULT_AI_COMPLETION_LIMITS.proofreadMaxTokens
+          )
+        );
+        setInlinePrefixChars(
+          String(payload.value.inlinePrefixChars ?? DEFAULT_AI_COMPLETION_LIMITS.inlinePrefixChars)
+        );
+        setInlineSuffixChars(
+          String(payload.value.inlineSuffixChars ?? DEFAULT_AI_COMPLETION_LIMITS.inlineSuffixChars)
+        );
+        setInlineDebounceMs(
+          String(payload.value.inlineDebounceMs ?? DEFAULT_AI_COMPLETION_LIMITS.inlineDebounceMs)
+        );
+        setProofreadContextChars(
+          String(
+            payload.value.proofreadContextChars ??
+              DEFAULT_AI_COMPLETION_LIMITS.proofreadContextChars
+          )
+        );
+        setProofreadMaxParagraphChars(
+          String(
+            payload.value.proofreadMaxParagraphChars ??
+              DEFAULT_AI_COMPLETION_LIMITS.proofreadMaxParagraphChars
+          )
+        );
+        setProofreadIdleDebounceMs(
+          String(
+            payload.value.proofreadIdleDebounceMs ??
+              DEFAULT_AI_COMPLETION_LIMITS.proofreadIdleDebounceMs
+          )
+        );
+        setProofreadExitDebounceMs(
+          String(
+            payload.value.proofreadExitDebounceMs ??
+              DEFAULT_AI_COMPLETION_LIMITS.proofreadExitDebounceMs
+          )
+        );
         setCompletionThinkingLevel(payload.value.completionThinkingLevel ?? "none");
         setProofreadThinkingLevel(payload.value.proofreadThinkingLevel ?? "medium");
       })
@@ -425,7 +508,14 @@ export function AiSettingsDialog({
   };
 
   const buildSerializedConfig = (): string => {
-    const parsedMaxTokens = Math.max(16, Math.min(4096, Number.parseInt(maxTokens, 10) || 128));
+    const clampInt = (raw: string, fallback: number, min: number, max: number): number => {
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isFinite(parsed)) {
+        return fallback;
+      }
+      return Math.max(min, Math.min(max, parsed));
+    };
+
     const resolvedBaseUrl =
       baseUrl.trim() ||
       (provider === "opencode-go"
@@ -445,7 +535,55 @@ export function AiSettingsDialog({
       ...(provider === "openai" && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       acpCommand: acpCommand.trim() || "agy",
       acpArgs: parsedAcpArgs.length > 0 ? parsedAcpArgs : ["acp"],
-      maxTokens: parsedMaxTokens,
+      maxTokens: clampInt(maxTokens, DEFAULT_AI_COMPLETION_LIMITS.maxTokens, 16, 8192),
+      proofreadMaxTokens: clampInt(
+        proofreadMaxTokens,
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadMaxTokens,
+        64,
+        16384
+      ),
+      inlinePrefixChars: clampInt(
+        inlinePrefixChars,
+        DEFAULT_AI_COMPLETION_LIMITS.inlinePrefixChars,
+        64,
+        8000
+      ),
+      inlineSuffixChars: clampInt(
+        inlineSuffixChars,
+        DEFAULT_AI_COMPLETION_LIMITS.inlineSuffixChars,
+        0,
+        4000
+      ),
+      inlineDebounceMs: clampInt(
+        inlineDebounceMs,
+        DEFAULT_AI_COMPLETION_LIMITS.inlineDebounceMs,
+        50,
+        5000
+      ),
+      proofreadContextChars: clampInt(
+        proofreadContextChars,
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadContextChars,
+        0,
+        4000
+      ),
+      proofreadMaxParagraphChars: clampInt(
+        proofreadMaxParagraphChars,
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadMaxParagraphChars,
+        200,
+        30000
+      ),
+      proofreadIdleDebounceMs: clampInt(
+        proofreadIdleDebounceMs,
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadIdleDebounceMs,
+        200,
+        15000
+      ),
+      proofreadExitDebounceMs: clampInt(
+        proofreadExitDebounceMs,
+        DEFAULT_AI_COMPLETION_LIMITS.proofreadExitDebounceMs,
+        50,
+        5000
+      ),
       completionThinkingLevel,
       proofreadThinkingLevel
     };
@@ -906,16 +1044,101 @@ export function AiSettingsDialog({
                   </div>
                 </div>
 
-                <label className="ai-max-tokens-inline">
-                  <span>Max Tokens</span>
-                  <input
-                    type="number"
-                    min={16}
-                    max={4096}
-                    value={maxTokens}
-                    onChange={(e) => setMaxTokens(e.target.value)}
-                  />
-                </label>
+                <details className="ai-advanced-details">
+                  <summary>上限与上下文参数</summary>
+                  <div className="ai-field-grid">
+                    <label>
+                      <span>补全 Max Tokens</span>
+                      <input
+                        type="number"
+                        min={16}
+                        max={8192}
+                        value={maxTokens}
+                        onChange={(e) => setMaxTokens(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>纠错 Max Tokens</span>
+                      <input
+                        type="number"
+                        min={64}
+                        max={16384}
+                        value={proofreadMaxTokens}
+                        onChange={(e) => setProofreadMaxTokens(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>补全前文字符</span>
+                      <input
+                        type="number"
+                        min={64}
+                        max={8000}
+                        value={inlinePrefixChars}
+                        onChange={(e) => setInlinePrefixChars(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>补全后文字符</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={4000}
+                        value={inlineSuffixChars}
+                        onChange={(e) => setInlineSuffixChars(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>补全防抖 (ms)</span>
+                      <input
+                        type="number"
+                        min={50}
+                        max={5000}
+                        value={inlineDebounceMs}
+                        onChange={(e) => setInlineDebounceMs(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>纠错前后文字符</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={4000}
+                        value={proofreadContextChars}
+                        onChange={(e) => setProofreadContextChars(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>纠错单段上限字符</span>
+                      <input
+                        type="number"
+                        min={200}
+                        max={30000}
+                        value={proofreadMaxParagraphChars}
+                        onChange={(e) => setProofreadMaxParagraphChars(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>纠错停顿防抖 (ms)</span>
+                      <input
+                        type="number"
+                        min={200}
+                        max={15000}
+                        value={proofreadIdleDebounceMs}
+                        onChange={(e) => setProofreadIdleDebounceMs(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>纠错离段防抖 (ms)</span>
+                      <input
+                        type="number"
+                        min={50}
+                        max={5000}
+                        value={proofreadExitDebounceMs}
+                        onChange={(e) => setProofreadExitDebounceMs(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </details>
               </div>
             </div>
 

@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import {
+  DEFAULT_AI_COMPLETION_LIMITS,
   getErrorMessage,
   isAiCompletionProvider,
   isAiOpenAiWireFormat,
@@ -105,6 +106,8 @@ interface EffectiveAiCompletionSettings {
   acpCommand: string;
   acpArgs: string[];
   maxTokens: number;
+  proofreadMaxTokens: number;
+  proofreadContextChars: number;
   completionThinkingLevel: AiThinkingLevel;
   proofreadThinkingLevel: AiThinkingLevel;
 }
@@ -410,6 +413,9 @@ function resolveEffectiveSettingsFromConfig(config: AiCompletionConfig): Effecti
     acpCommand,
     acpArgs,
     maxTokens: config.maxTokens ?? DEFAULT_AI_COMPLETION_CONFIG.maxTokens,
+    proofreadMaxTokens: config.proofreadMaxTokens ?? DEFAULT_AI_COMPLETION_LIMITS.proofreadMaxTokens,
+    proofreadContextChars:
+      config.proofreadContextChars ?? DEFAULT_AI_COMPLETION_LIMITS.proofreadContextChars,
     completionThinkingLevel,
     proofreadThinkingLevel
   };
@@ -435,7 +441,6 @@ interface PromptPair {
   user: string;
   stopSequences?: string[];
   maxTokensOverride?: number;
-  maxTokensCap?: number;
 }
 
 function buildAiCompletionPrompt(input: AiInlineCompletionInput): PromptPair {
@@ -448,18 +453,23 @@ function buildAiCompletionPrompt(input: AiInlineCompletionInput): PromptPair {
     system:
       "你是 Markdown+LaTeX 编辑器行内补全引擎。仅输出要插入到 <cursor/> 处的简短续写（优先补全当前半句、句子或当前 LaTeX 表达式/环境配对，通常 5~40 字），禁止解释、禁止代码围栏、禁止重复已有前后文。",
     user: `${languageHint}\n<prefix>${input.prefix}</prefix><cursor/><suffix>${input.suffix}</suffix>`,
-    stopSequences: ["\n\n"],
-    maxTokensCap: 96
+    stopSequences: ["\n\n"]
   };
 }
 
-function buildAiProofreadPrompt(input: AiProofreadInput): PromptPair {
-  const before = input.contextBefore?.trim()
-    ? `<context_before>\n${input.contextBefore.slice(-300)}\n</context_before>\n`
-    : "";
-  const after = input.contextAfter?.trim()
-    ? `\n<context_after>\n${input.contextAfter.slice(0, 300)}\n</context_after>`
-    : "";
+function buildAiProofreadPrompt(
+  input: AiProofreadInput,
+  settings: Pick<EffectiveAiCompletionSettings, "proofreadMaxTokens" | "proofreadContextChars">
+): PromptPair {
+  const ctxLimit = Math.max(0, settings.proofreadContextChars);
+  const before =
+    ctxLimit > 0 && input.contextBefore?.trim()
+      ? `<context_before>\n${input.contextBefore.slice(-ctxLimit)}\n</context_before>\n`
+      : "";
+  const after =
+    ctxLimit > 0 && input.contextAfter?.trim()
+      ? `\n<context_after>\n${input.contextAfter.slice(0, ctxLimit)}\n</context_after>`
+      : "";
 
   return {
     system: [
@@ -470,7 +480,7 @@ function buildAiProofreadPrompt(input: AiProofreadInput): PromptPair {
       '{"issues":[{"original":"段落内需替换的精确原文字段","replacement":"修复后的文本","reason":"简短审查原因(18字以内)","severity":"error|warning|suggestion"}]}'
     ].join("\n"),
     user: `${before}<target_paragraph>\n${input.paragraph}\n</target_paragraph>${after}`,
-    maxTokensOverride: 512
+    maxTokensOverride: settings.proofreadMaxTokens
   };
 }
 
@@ -532,14 +542,11 @@ function buildOpenCodeGoUpstreamRequest(
   thinkingLevel: AiThinkingLevel,
   credentials: { accessToken: string; orgId?: string; scopedOrgId?: string }
 ): UpstreamRequest {
-  const uncappedBase = Math.max(settings.maxTokens, prompt.maxTokensOverride ?? 0);
-  const baseMaxTokens =
-    prompt.maxTokensCap !== undefined ? Math.min(uncappedBase, prompt.maxTokensCap) : uncappedBase;
+  const baseMaxTokens = prompt.maxTokensOverride ?? settings.maxTokens;
   const target = resolveOpenCodeGoGatewayTarget(settings.baseUrl, settings.model);
   const effort = mapThinkingLevelForOpenCodeGoModel(target.wireModelId, thinkingLevel);
 
-  // Reserve extra tokens when reasoning is active, but keep inline-completion reserve tight
-  // (256 tokens) when the user requested `none` so thinking-only models don't stall for seconds.
+  // Reserve extra tokens only when reasoning is actually active on the wire.
   const modelAlwaysReasons =
     Boolean(effort && effort !== "none") ||
     (target.spec?.reasoning === true && !target.spec?.toggleReasoning && effort !== "none");
@@ -547,11 +554,9 @@ function buildOpenCodeGoUpstreamRequest(
     thinkingLevel !== "none"
       ? computeThinkingTokenReserve(thinkingLevel)
       : modelAlwaysReasons
-        ? prompt.maxTokensCap !== undefined
-          ? 256
-          : effort === "max"
-            ? 1024
-            : 512
+        ? effort === "max"
+          ? 1024
+          : 512
         : 0;
   const maxTokens = baseMaxTokens + reserve;
 
@@ -632,6 +637,8 @@ function buildOpenCodeGoUpstreamRequest(
       }
       // Note: Fixed/binary Anthropic reasoning models without `budget` (e.g. `minimax-m3`)
       // must NOT receive `budget_tokens` or `output_config`, otherwise upstream returns HTTP 400!
+    } else if (target.spec?.toggleReasoning || isClaude || supportsBudget) {
+      body.thinking = { type: "disabled" };
     }
 
     return {
@@ -705,9 +712,7 @@ function buildStandardHttpUpstreamRequest(
   prompt: PromptPair,
   thinkingLevel: AiThinkingLevel
 ): UpstreamRequest {
-  const uncappedBase = Math.max(settings.maxTokens, prompt.maxTokensOverride ?? 0);
-  const baseMaxTokens =
-    prompt.maxTokensCap !== undefined ? Math.min(uncappedBase, prompt.maxTokensCap) : uncappedBase;
+  const baseMaxTokens = prompt.maxTokensOverride ?? settings.maxTokens;
   const reserve = computeThinkingTokenReserve(thinkingLevel);
   const maxTokens = baseMaxTokens + reserve;
   const model = settings.model.trim();
@@ -1421,7 +1426,7 @@ export async function proofreadAiParagraph(
     return { issues: [] };
   }
 
-  const prompt = buildAiProofreadPrompt(input);
+  const prompt = buildAiProofreadPrompt(input, settings);
   const content = await executeAiPrompt(
     configRoot,
     settings,

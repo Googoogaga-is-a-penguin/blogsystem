@@ -30,6 +30,14 @@ export const commandPalettePlugin: PluginDefinition = {
       }
     });
     context.registerCommand({
+      id: "ai.proofreadDocument",
+      title: "AI: Proofread Unreviewed Paragraphs in Document",
+      keywords: ["ai", "proofread", "document", "all", "unreviewed", "全文", "未审", "纠错", "审查"],
+      handler(api) {
+        api.proofreadDocument?.();
+      }
+    });
+    context.registerCommand({
       id: "ai.triggerInlineCompletion",
       title: "AI: Trigger Inline Completion",
       keywords: ["ai", "inline", "ghost", "tab", "completion", "补全"],

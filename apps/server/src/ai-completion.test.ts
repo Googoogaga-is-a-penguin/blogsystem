@@ -1436,3 +1436,114 @@ test("SSE /api/ai/completion/stream streams progressive chunks, halts early on s
     restoreEnv();
   }
 });
+
+test("proofreadRules persists custom rules, injects active rules into prompt, invalidates cache on rule edits, and skips LLM when 0 rules are active", async () => {
+  const restoreEnv = clearAiCompletionEnv();
+  const configRoot = await setupConfigRoot();
+
+  await assert.rejects(
+    () =>
+      saveAiCompletionConfig(
+        configRoot,
+        JSON.stringify({
+          enabled: true,
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-5-mini",
+          proofreadRules: "not-an-array"
+        })
+      ),
+    ConfigValidationError
+  );
+
+  const saved = await saveAiCompletionConfig(
+    configRoot,
+    JSON.stringify({
+      enabled: true,
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-5-mini",
+      apiKey: "sk-rules",
+      provider: "openai",
+      proofreadRules: [
+        { id: "r-term", text: "统一将 RL 强化学习中的“回报函数”审校为“奖励函数”", enabled: true },
+        { id: "r-off", text: "已禁用的规则不应出现在提示词中", enabled: false }
+      ]
+    })
+  );
+  assert.equal(saved.value.proofreadRules?.length, 2);
+  assert.equal(saved.value.proofreadRules?.[0].id, "r-term");
+  assert.equal(saved.value.proofreadRules?.[1].enabled, false);
+
+  const systemPrompts: string[] = [];
+  const restoreFetch = stubFetch(async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      messages?: Array<{ role: string; content: string }>;
+    };
+    const sys = body.messages?.find((m) => m.role === "system")?.content ?? "";
+    systemPrompts.push(sys);
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content:
+                '{"issues":[{"original":"回报函数","replacement":"奖励函数","reason":"统一术语","severity":"suggestion"}]}'
+            }
+          }
+        ]
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  });
+
+  try {
+    const first = await proofreadAiParagraph(configRoot, {
+      paragraph: "在马尔可夫决策过程中，回报函数决定了最优策略。"
+    });
+    assert.equal(first.issues.length, 1);
+    assert.equal(first.issues[0].replacement, "奖励函数");
+    assert.equal(systemPrompts.length, 1);
+    assert.match(systemPrompts[0], /统一将 RL 强化学习中的“回报函数”审校为“奖励函数”/);
+    assert.doesNotMatch(systemPrompts[0], /已禁用的规则不应出现在提示词中/);
+
+    // Repeat scan with identical rules hits server cache (0 extra fetch calls)
+    const cached = await proofreadAiParagraph(configRoot, {
+      paragraph: "在马尔可夫决策过程中，回报函数决定了最优策略。"
+    });
+    assert.equal(cached.issues.length, 1);
+    assert.equal(systemPrompts.length, 1);
+
+    // Modifying rules invalidates cache and triggers a fresh scan with updated rules
+    await saveAiCompletionConfig(
+      configRoot,
+      JSON.stringify({
+        ...saved.value,
+        proofreadRules: [
+          { id: "r-latex", text: "仅检查 LaTeX 数学公式闭合与命令拼写错误", enabled: true }
+        ]
+      })
+    );
+    await proofreadAiParagraph(configRoot, {
+      paragraph: "在马尔可夫决策过程中，回报函数决定了最优策略。"
+    });
+    assert.equal(systemPrompts.length, 2);
+    assert.match(systemPrompts[1], /仅检查 LaTeX 数学公式闭合与命令拼写错误/);
+    assert.doesNotMatch(systemPrompts[1], /回报函数/);
+
+    // Disabling or deleting all rules skips upstream LLM requests completely
+    await saveAiCompletionConfig(
+      configRoot,
+      JSON.stringify({
+        ...saved.value,
+        proofreadRules: []
+      })
+    );
+    const skipped = await proofreadAiParagraph(configRoot, {
+      paragraph: "在马尔可夫决策过程中，回报函数决定了最优策略。"
+    });
+    assert.deepEqual(skipped.issues, []);
+    assert.equal(systemPrompts.length, 2);
+  } finally {
+    restoreFetch();
+    restoreEnv();
+  }
+});

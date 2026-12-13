@@ -19,9 +19,13 @@ import {
 import type { AiProofreadIssue } from "../../api";
 import {
   getAiCompletionLimits,
+  getAiCompletionStatusWithRetry,
+  getAiProofreadRulesSignature,
+  hasActiveAiProofreadRules,
   isAiAutoProofreadEnabled,
   isAiInlineForegroundBusy,
-  requestAiParagraphProofread
+  requestAiParagraphProofread,
+  subscribeAiCompletionStatus
 } from "../../ai-inline-completion";
 import { hashText } from "../../utils";
 import {
@@ -32,26 +36,40 @@ import {
 } from "./cm-ime-guard";
 
 /**
- * Automatic paragraph-level AI proofreading (`自动纠错`) for CodeMirror 6.
+ * Automatic & manual paragraph-level AI proofreading (`自动纠错`) for CodeMirror 6.
  *
- * Workflow:
- * 1. Tracks the prose paragraph currently being edited.
- * 2. When the user finishes a paragraph (presses Enter into a blank line /
- *    next block, moves the cursor out of the edited paragraph, or pauses for
- *    1.8s after writing >= 8 characters), scans that paragraph's internal text
- *    via `/api/ai/proofread`.
- * 3. Maps returned issues to exact document offsets `[from, to]`, rendering a
- *    subtle underline in the text and a floating review prompt anchored on the
- *    far right edge of the editor plane (`Fix` / `Ignore`).
- * 4. Hovering over a floating card shows a diff popover AND previews the fix
- *    inline inside the editor (`[original]` struck through + `→ replacement`).
- * 5. Clicking `Fix` immediately applies the replacement in a single undoable
- *    transaction; clicking `Ignore` dismisses the issue and suppresses repeat
- *    reports for the same `(original => replacement)` pair.
+ * Capabilities:
+ * 1. Explicit per-paragraph review state tracking (`unscanned | dirty | scanning | reviewed`)
+ *    keyed by `(rulesSignature, paragraphHash)` with bounded `localStorage` persistence
+ *    for clean reviewed paragraphs across page reloads and automatic invalidation whenever
+ *    a paragraph's text or active `proofreadRules` changes.
+ * 2. Multi-paragraph dirty range tracking & FIFO exit queue (`ParagraphProofreadTracker`):
+ *    multi-paragraph pastes or rapid edits across paragraphs A -> B -> C preserve and
+ *    sequentially review every modified paragraph without dropping earlier ones, while
+ *    yielding to foreground Tab completion typing/streaming.
+ * 3. Top-right progress & batch-review status pill (`已审 X/Y 段 · 审阅未审`) plus
+ *    `proofreadAllUnscannedParagraphsCommand` (`ai.proofreadDocument`).
  */
 
-const MIN_PARAGRAPH_NON_WS_CHARS = 8;
+export const MIN_PARAGRAPH_NON_WS_CHARS = 8;
+export const REVIEWED_PARAGRAPHS_STORAGE_KEY = "blog-system.ai-proofread-reviewed.v1";
+const MAX_PERSISTED_REVIEWED_PARAGRAPHS = 500;
 const CARD_VERTICAL_GAP_PX = 8;
+
+export type ParagraphReviewStatus = "unscanned" | "dirty" | "scanning" | "reviewed";
+
+export interface ParagraphReviewSummary {
+  eligibleCount: number;
+  reviewedCount: number;
+  dirtyCount: number;
+  unscannedCount: number;
+  scanningCount: number;
+}
+
+export interface ProofreadStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
 
 export interface MarkdownParagraphBlock {
   from: number;
@@ -96,6 +114,438 @@ export const upsertProofreadIssuesForRange = StateEffect.define<{
 export const dismissProofreadIssue = StateEffect.define<string>();
 export const clearAllProofreadIssues = StateEffect.define<null>();
 export const setHoveredProofreadIssue = StateEffect.define<string | null>();
+
+export function isParagraphEligibleForProofread(
+  paragraphText: string,
+  maxParagraphChars: number
+): boolean {
+  const nonWsLength = paragraphText.replace(/\s+/g, "").length;
+  return nonWsLength >= MIN_PARAGRAPH_NON_WS_CHARS && paragraphText.length <= maxParagraphChars;
+}
+
+export function buildReviewedParagraphKey(paragraphText: string, rulesSignature: string): string {
+  return `${rulesSignature}:${hashText(paragraphText)}`;
+}
+
+function resolveDefaultStorage(): ProofreadStorageLike | null {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Ignore storage security errors in sandboxed iframes / headless environments
+  }
+  return null;
+}
+
+/**
+ * Tracks reviewed paragraphs across the current session and persists clean
+ * reviewed paragraph keys `(rulesSignature:paragraphHash)` in bounded LRU storage.
+ */
+export class ReviewedParagraphStore {
+  private readonly persistedKeys = new Set<string>();
+  private readonly sessionKeys = new Set<string>();
+
+  constructor(
+    private readonly storage: ProofreadStorageLike | null = resolveDefaultStorage(),
+    private readonly maxEntries = MAX_PERSISTED_REVIEWED_PARAGRAPHS
+  ) {
+    this.loadFromStorage();
+  }
+
+  private loadFromStorage(): void {
+    if (!this.storage) {
+      return;
+    }
+    try {
+      const raw = this.storage.getItem(REVIEWED_PARAGRAPHS_STORAGE_KEY);
+      if (!raw) {
+        return;
+      }
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) {
+        return;
+      }
+      for (const item of parsed) {
+        if (typeof item === "string" && item.length > 0) {
+          this.persistedKeys.add(item);
+        }
+      }
+      this.trimSet(this.persistedKeys);
+    } catch {
+      // Ignore malformed storage entries
+    }
+  }
+
+  private persistToStorage(): void {
+    if (!this.storage) {
+      return;
+    }
+    try {
+      this.storage.setItem(
+        REVIEWED_PARAGRAPHS_STORAGE_KEY,
+        JSON.stringify([...this.persistedKeys])
+      );
+    } catch {
+      // Ignore quota errors
+    }
+  }
+
+  private trimSet(target: Set<string>): void {
+    while (target.size > this.maxEntries) {
+      const oldest = target.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      target.delete(oldest);
+    }
+  }
+
+  private promoteInSet(target: Set<string>, key: string): void {
+    target.delete(key);
+    target.add(key);
+    this.trimSet(target);
+  }
+
+  has(paragraphText: string, rulesSignature: string): boolean {
+    const key = buildReviewedParagraphKey(paragraphText, rulesSignature);
+    return this.sessionKeys.has(key) || this.persistedKeys.has(key);
+  }
+
+  markReviewed(
+    paragraphText: string,
+    rulesSignature: string,
+    options?: { persistClean?: boolean }
+  ): void {
+    const key = buildReviewedParagraphKey(paragraphText, rulesSignature);
+    this.promoteInSet(this.sessionKeys, key);
+
+    if (options?.persistClean !== false) {
+      this.promoteInSet(this.persistedKeys, key);
+      this.persistToStorage();
+    } else if (this.persistedKeys.delete(key)) {
+      this.persistToStorage();
+    }
+  }
+
+  unmark(paragraphText: string, rulesSignature: string): void {
+    const key = buildReviewedParagraphKey(paragraphText, rulesSignature);
+    this.sessionKeys.delete(key);
+    if (this.persistedKeys.delete(key)) {
+      this.persistToStorage();
+    }
+  }
+
+  clearSessionOnly(): void {
+    this.sessionKeys.clear();
+  }
+}
+
+interface DirtyDocRange {
+  from: number;
+  to: number;
+}
+
+/**
+ * Pure multi-paragraph state & FIFO review queue coordinator.
+ *
+ * Ensures multi-paragraph pastes or rapid edits across paragraphs A -> B -> C
+ * never overwrite earlier dirty paragraphs, while keeping the currently focused
+ * paragraph on an idle debounce and exited paragraphs on an exit queue.
+ */
+export class ParagraphProofreadTracker {
+  private dirtyRanges: DirtyDocRange[] = [];
+  private readonly pendingQueue: Array<{ block: MarkdownParagraphBlock; rulesSignature: string }> =
+    [];
+  private readonly pendingKeys = new Set<string>();
+  private scanningKey: string | null = null;
+
+  constructor(readonly store: ReviewedParagraphStore = new ReviewedParagraphStore(null)) {}
+
+  get pendingCount(): number {
+    return this.pendingQueue.length;
+  }
+
+  get isScanning(): boolean {
+    return this.scanningKey !== null;
+  }
+
+  get hasDirtyRanges(): boolean {
+    return this.dirtyRanges.length > 0;
+  }
+
+  private normalizeDirtyRanges(ranges: DirtyDocRange[]): DirtyDocRange[] {
+    if (ranges.length <= 1) {
+      return ranges.map((r) => ({ from: Math.min(r.from, r.to), to: Math.max(r.from, r.to) }));
+    }
+    const sorted = ranges
+      .map((r) => ({ from: Math.min(r.from, r.to), to: Math.max(r.from, r.to) }))
+      .sort((a, b) => a.from - b.from || a.to - b.to);
+    const merged: DirtyDocRange[] = [sorted[0]];
+    for (let i = 1; i < sorted.length; i += 1) {
+      const current = sorted[i];
+      const prev = merged[merged.length - 1];
+      if (current.from <= prev.to) {
+        prev.to = Math.max(prev.to, current.to);
+      } else {
+        merged.push(current);
+      }
+    }
+    return merged;
+  }
+
+  mapChanges(changes: ChangeDesc): void {
+    if (this.dirtyRanges.length === 0) {
+      return;
+    }
+    const mapped = this.dirtyRanges.map((range) => ({
+      from: changes.mapPos(range.from, -1),
+      to: changes.mapPos(range.to, 1)
+    }));
+    this.dirtyRanges = this.normalizeDirtyRanges(mapped);
+  }
+
+  recordUserEditChanges(changes: ChangeDesc): void {
+    const added: DirtyDocRange[] = [...this.dirtyRanges];
+    changes.iterChangedRanges((_fromA: number, _toA: number, fromB: number, toB: number) => {
+      added.push({ from: fromB, to: toB });
+    });
+    this.dirtyRanges = this.normalizeDirtyRanges(added);
+  }
+
+  enqueueParagraph(
+    paragraph: MarkdownParagraphBlock,
+    rulesSignature: string,
+    options?: { force?: boolean; front?: boolean }
+  ): boolean {
+    const force = options?.force === true;
+    const key = buildReviewedParagraphKey(paragraph.text, rulesSignature);
+    if (!force && this.store.has(paragraph.text, rulesSignature)) {
+      return false;
+    }
+    if (this.pendingKeys.has(key)) {
+      const idx = this.pendingQueue.findIndex(
+        (entry) => buildReviewedParagraphKey(entry.block.text, entry.rulesSignature) === key
+      );
+      if (idx >= 0) {
+        this.pendingQueue[idx] = { block: paragraph, rulesSignature };
+      }
+      return false;
+    }
+    if (!force && this.scanningKey === key) {
+      return false;
+    }
+    this.pendingKeys.add(key);
+    if (options?.front) {
+      this.pendingQueue.unshift({ block: paragraph, rulesSignature });
+    } else {
+      this.pendingQueue.push({ block: paragraph, rulesSignature });
+    }
+    return true;
+  }
+
+  /**
+   * Reconciles dirty ranges against extracted paragraphs:
+   * - Paragraphs no longer containing `caret` (or all dirty paragraphs when
+   *   `flushActiveAtCaret` is true) move into the FIFO `pendingQueue`.
+   * - The paragraph currently containing `caret` stays in `dirtyRanges` so its
+   *   idle timer resets while the author continues typing inside it.
+   */
+  reconcile(params: {
+    docText: string;
+    caret: number | null;
+    flushActiveAtCaret?: boolean;
+    rulesSignature: string;
+    maxParagraphChars: number;
+  }): {
+    activeDirtyParagraph: MarkdownParagraphBlock | null;
+    newlyQueuedCount: number;
+    paragraphs: MarkdownParagraphBlock[];
+  } {
+    const { docText, caret, flushActiveAtCaret = false, rulesSignature, maxParagraphChars } = params;
+    const paragraphs = extractMarkdownParagraphs(docText);
+    if (this.dirtyRanges.length === 0) {
+      return { activeDirtyParagraph: null, newlyQueuedCount: 0, paragraphs };
+    }
+
+    const nextDirtyRanges: DirtyDocRange[] = [];
+    let activeDirtyParagraph: MarkdownParagraphBlock | null = null;
+    let newlyQueuedCount = 0;
+
+    for (const block of paragraphs) {
+      const overlapsDirty = this.dirtyRanges.some(
+        (range) => range.from <= block.to && range.to >= block.from
+      );
+      if (!overlapsDirty) {
+        continue;
+      }
+
+      if (this.store.has(block.text, rulesSignature)) {
+        continue;
+      }
+
+      const containsCaret = caret !== null && caret >= block.from && caret <= block.to;
+      if (containsCaret && !flushActiveAtCaret) {
+        // Keep tracking the caret's paragraph even before it reaches 8 non-ws chars
+        nextDirtyRanges.push({ from: block.from, to: block.to });
+        if (isParagraphEligibleForProofread(block.text, maxParagraphChars)) {
+          activeDirtyParagraph = block;
+        }
+        continue;
+      }
+
+      if (isParagraphEligibleForProofread(block.text, maxParagraphChars)) {
+        if (this.enqueueParagraph(block, rulesSignature)) {
+          newlyQueuedCount += 1;
+        }
+      }
+    }
+
+    this.dirtyRanges = this.normalizeDirtyRanges(nextDirtyRanges);
+    return { activeDirtyParagraph, newlyQueuedCount, paragraphs };
+  }
+
+  enqueueAllUnreviewed(
+    docText: string,
+    rulesSignature: string,
+    maxParagraphChars: number
+  ): number {
+    const paragraphs = extractMarkdownParagraphs(docText);
+    this.dirtyRanges = [];
+    let added = 0;
+    for (const block of paragraphs) {
+      if (!isParagraphEligibleForProofread(block.text, maxParagraphChars)) {
+        continue;
+      }
+      if (this.store.has(block.text, rulesSignature)) {
+        continue;
+      }
+      if (this.enqueueParagraph(block, rulesSignature)) {
+        added += 1;
+      }
+    }
+    return added;
+  }
+
+  dequeueNext(
+    docText: string,
+    rulesSignature: string,
+    maxParagraphChars: number
+  ): MarkdownParagraphBlock | null {
+    if (this.pendingQueue.length === 0) {
+      return null;
+    }
+    const latestParagraphs = extractMarkdownParagraphs(docText);
+
+    while (this.pendingQueue.length > 0) {
+      const nextEntry = this.pendingQueue.shift()!;
+      const entryKey = buildReviewedParagraphKey(nextEntry.block.text, nextEntry.rulesSignature);
+      this.pendingKeys.delete(entryKey);
+
+      if (nextEntry.rulesSignature !== rulesSignature) {
+        continue;
+      }
+
+      const fresh =
+        latestParagraphs.find(
+          (item) => item.from === nextEntry.block.from && item.text === nextEntry.block.text
+        ) ??
+        latestParagraphs.find((item) => item.text === nextEntry.block.text) ??
+        null;
+
+      if (!fresh) {
+        continue;
+      }
+      if (!isParagraphEligibleForProofread(fresh.text, maxParagraphChars)) {
+        continue;
+      }
+      if (this.store.has(fresh.text, rulesSignature)) {
+        continue;
+      }
+      return fresh;
+    }
+
+    return null;
+  }
+
+  setScanning(paragraphText: string | null, rulesSignature: string): void {
+    this.scanningKey =
+      paragraphText !== null ? buildReviewedParagraphKey(paragraphText, rulesSignature) : null;
+  }
+
+  clearPending(): void {
+    this.dirtyRanges = [];
+    this.pendingQueue.length = 0;
+    this.pendingKeys.clear();
+  }
+
+  getParagraphStatus(
+    paragraph: MarkdownParagraphBlock,
+    rulesSignature: string,
+    maxParagraphChars: number
+  ): ParagraphReviewStatus | "ineligible" {
+    if (!isParagraphEligibleForProofread(paragraph.text, maxParagraphChars)) {
+      return "ineligible";
+    }
+    const key = buildReviewedParagraphKey(paragraph.text, rulesSignature);
+    if (this.scanningKey === key) {
+      return "scanning";
+    }
+    if (this.store.has(paragraph.text, rulesSignature)) {
+      return "reviewed";
+    }
+    if (
+      this.pendingKeys.has(key) ||
+      this.dirtyRanges.some((range) => range.from <= paragraph.to && range.to >= paragraph.from)
+    ) {
+      return "dirty";
+    }
+    return "unscanned";
+  }
+
+  summarizeDocument(
+    docText: string,
+    rulesSignature: string,
+    maxParagraphChars: number
+  ): ParagraphReviewSummary {
+    const paragraphs = extractMarkdownParagraphs(docText);
+    let eligibleCount = 0;
+    let reviewedCount = 0;
+    let dirtyCount = 0;
+    let unscannedCount = 0;
+    let scanningCount = 0;
+
+    for (const block of paragraphs) {
+      const status = this.getParagraphStatus(block, rulesSignature, maxParagraphChars);
+      if (status === "ineligible") {
+        continue;
+      }
+      eligibleCount += 1;
+      switch (status) {
+        case "reviewed":
+          reviewedCount += 1;
+          break;
+        case "scanning":
+          scanningCount += 1;
+          break;
+        case "dirty":
+          dirtyCount += 1;
+          break;
+        case "unscanned":
+          unscannedCount += 1;
+          break;
+      }
+    }
+
+    return {
+      eligibleCount,
+      reviewedCount,
+      dirtyCount,
+      unscannedCount,
+      scanningCount
+    };
+  }
+}
 
 function isFenceDelimiterLine(trimmed: string): { char: "`" | "~"; length: number } | null {
   const match = /^(`{3,}|~{3,})/.exec(trimmed);
@@ -293,9 +743,9 @@ export function resolveProofreadCardPlacements(
 ): ProofreadCardPlacement[] {
   const sorted = [...anchors].sort((a, b) => a.idealTop - b.idealTop);
   const placements: ProofreadCardPlacement[] = [];
-  let bottom = 8 - gap;
+  let bottom = 36 - gap;
   for (const anchor of sorted) {
-    const top = Math.max(8, anchor.idealTop, bottom + gap);
+    const top = Math.max(36, anchor.idealTop, bottom + gap);
     placements.push({ id: anchor.id, top });
     bottom = top + anchor.height;
   }
@@ -445,35 +895,54 @@ function signatureForIssue(issue: Pick<AiProofreadIssue, "original" | "replaceme
 
 interface ViewProofreadController {
   proofreadParagraphAtCaret: (force: boolean) => void;
+  proofreadAllUnscannedParagraphs: () => void;
+  getReviewSummary: () => ParagraphReviewSummary;
 }
 
+const sharedReviewedParagraphStore = new ReviewedParagraphStore();
 const controllers = new WeakMap<EditorView, ViewProofreadController>();
 
 const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
   class {
     private readonly layer: HTMLDivElement;
-    private readonly scanningBadge: HTMLDivElement;
+    private readonly statusBadge: HTMLButtonElement;
     private readonly cards = new Map<string, HTMLDivElement>();
-    private readonly scannedParagraphHashes = new Set<string>();
+    private readonly tracker = new ParagraphProofreadTracker(sharedReviewedParagraphStore);
     private readonly ignoredSignatures = new Set<string>();
-    private dirtyParagraph: { from: number; to: number } | null = null;
     private idleTimer: ReturnType<typeof setTimeout> | null = null;
-    private exitTimer: ReturnType<typeof setTimeout> | null = null;
+    private queueTimer: ReturnType<typeof setTimeout> | null = null;
     private activeAbort: AbortController | null = null;
+    private activeScanBlock: { block: MarkdownParagraphBlock; rulesSignature: string } | null =
+      null;
+    private manualBatchActive = false;
+    private lastObservedRulesSignature = getAiProofreadRulesSignature();
     private layoutRaf = 0;
     private resizeObserver: ResizeObserver | null = null;
     private readonly onScroll: () => void;
+    private readonly unsubscribeStatus: () => void;
 
     constructor(private readonly view: EditorView) {
       this.layer = document.createElement("div");
       this.layer.className = "cm-ai-proofread-layer";
       this.layer.setAttribute("aria-label", "AI 自动纠错建议");
 
-      this.scanningBadge = document.createElement("div");
-      this.scanningBadge.className = "cm-ai-proofread-scanning";
-      this.scanningBadge.textContent = "AI 审查段落中…";
-      this.scanningBadge.hidden = true;
-      this.layer.appendChild(this.scanningBadge);
+      this.statusBadge = document.createElement("button");
+      this.statusBadge.type = "button";
+      this.statusBadge.className = "cm-ai-proofread-scanning";
+      this.statusBadge.hidden = true;
+      this.statusBadge.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      });
+      this.statusBadge.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (this.statusBadge.classList.contains("is-actionable")) {
+          this.triggerBatchProofread();
+          this.view.focus();
+        }
+      });
+      this.layer.appendChild(this.statusBadge);
 
       view.dom.appendChild(this.layer);
 
@@ -485,22 +954,52 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
         this.resizeObserver.observe(view.dom);
       }
 
+      this.unsubscribeStatus = subscribeAiCompletionStatus(() => {
+        if (!this.view.dom.isConnected) {
+          return;
+        }
+        const nextRulesSig = getAiProofreadRulesSignature();
+        if (nextRulesSig !== this.lastObservedRulesSignature) {
+          this.lastObservedRulesSignature = nextRulesSig;
+          this.tracker.clearPending();
+          if (this.activeAbort) {
+            this.activeAbort.abort();
+          }
+          if (!isCmImeActive(this.view)) {
+            this.view.dispatch({ effects: clearAllProofreadIssues.of(null) });
+          }
+        }
+        if (!isAiAutoProofreadEnabled() && !this.manualBatchActive) {
+          this.tracker.clearPending();
+        }
+        this.refreshStatusBadge();
+      });
+
       controllers.set(view, {
         proofreadParagraphAtCaret: (force) => {
           const caret = view.state.selection.main.head;
           const paragraphs = extractMarkdownParagraphs(view.state.doc.toString());
           const target =
             findParagraphAtOffset(paragraphs, caret) ??
-            // If cursor is on a blank line right after pressing Enter, scan the paragraph right above!
             paragraphs.filter((p) => p.to <= caret).at(-1) ??
             null;
           if (target) {
             void this.scanParagraph(target, force);
           }
-        }
+        },
+        proofreadAllUnscannedParagraphs: () => {
+          this.triggerBatchProofread();
+        },
+        getReviewSummary: () =>
+          this.tracker.summarizeDocument(
+            view.state.doc.toString(),
+            getAiProofreadRulesSignature(),
+            getAiCompletionLimits().proofreadMaxParagraphChars
+          )
       });
 
       this.syncCards();
+      this.refreshStatusBadge();
     }
 
     update(update: ViewUpdate) {
@@ -508,6 +1007,10 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
       const nextField = update.state.field(aiProofreadStateField);
       if (prevField !== nextField || update.viewportChanged || update.geometryChanged) {
         this.syncCards();
+      }
+
+      if (update.docChanged) {
+        this.tracker.mapChanges(update.changes);
       }
 
       if (
@@ -521,81 +1024,53 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
         tr.effects.some((effect) => effect.is(cmImeCompositionSettled))
       );
 
-      // Map dirtyParagraph bounds if document changed
-      if (update.docChanged && this.dirtyParagraph) {
-        this.dirtyParagraph = {
-          from: update.changes.mapPos(this.dirtyParagraph.from, -1),
-          to: update.changes.mapPos(this.dirtyParagraph.to, 1)
-        };
-      }
-
       const isUserEdit =
         settledIme ||
         update.transactions.some(
           (tr) =>
             tr.docChanged &&
-            (tr.isUserEvent("input") || tr.isUserEvent("delete") || tr.isUserEvent("input.complete"))
+            (tr.isUserEvent("input") ||
+              tr.isUserEvent("delete") ||
+              tr.isUserEvent("input.complete"))
         );
 
-      const docText = update.state.doc.toString();
-      const paragraphs = isUserEdit || this.dirtyParagraph ? extractMarkdownParagraphs(docText) : [];
-      const caret = update.state.selection.main.head;
-
-      if (isUserEdit) {
-        const currentPara = findParagraphAtOffset(paragraphs, caret);
-        if (currentPara) {
-          // If there was a DIFFERENT dirty paragraph before this edit (e.g. user pressed Enter
-          // and started typing on a new paragraph), scan the previous finished paragraph first!
-          if (
-            this.dirtyParagraph &&
-            (currentPara.from > this.dirtyParagraph.to || currentPara.to < this.dirtyParagraph.from)
-          ) {
-            const finishedPara = findParagraphAtOffset(
-              paragraphs,
-              Math.max(0, Math.min(this.dirtyParagraph.from, update.state.doc.length))
-            );
-            if (finishedPara) {
-              this.scheduleExitScan(finishedPara);
-            }
-          }
-          this.dirtyParagraph = { from: currentPara.from, to: currentPara.to };
-          this.scheduleIdleScan();
-        } else if (this.dirtyParagraph) {
-          // User just pressed Enter onto a blank line after finishing a paragraph!
-          const probe = Math.max(0, Math.min(this.dirtyParagraph.from, update.state.doc.length));
-          const finishedPara =
-            findParagraphAtOffset(paragraphs, probe) ??
-            paragraphs.filter((p) => p.to <= caret).at(-1) ??
-            null;
-          this.dirtyParagraph = null;
-          this.clearIdleTimer();
-          if (finishedPara) {
-            this.scheduleExitScan(finishedPara);
-          }
-        }
-        return;
+      if (isUserEdit && update.docChanged) {
+        this.tracker.recordUserEditChanges(update.changes);
       }
 
-      // Selection moved outside the dirty paragraph without editing
-      if (update.selectionSet && this.dirtyParagraph) {
-        if (caret < this.dirtyParagraph.from || caret > this.dirtyParagraph.to) {
-          const probe = Math.max(0, Math.min(this.dirtyParagraph.from, update.state.doc.length));
-          const finishedPara = findParagraphAtOffset(paragraphs, probe);
-          this.dirtyParagraph = null;
+      if (isUserEdit || (update.selectionSet && this.tracker.hasDirtyRanges)) {
+        const docText = update.state.doc.toString();
+        const caret = update.state.selection.main.head;
+        const limits = getAiCompletionLimits();
+        const rulesSignature = getAiProofreadRulesSignature();
+
+        const { activeDirtyParagraph } = this.tracker.reconcile({
+          docText,
+          caret,
+          flushActiveAtCaret: false,
+          rulesSignature,
+          maxParagraphChars: limits.proofreadMaxParagraphChars
+        });
+
+        if (activeDirtyParagraph) {
+          this.scheduleIdleScan();
+        } else {
           this.clearIdleTimer();
-          if (finishedPara) {
-            this.scheduleExitScan(finishedPara);
-          }
         }
+
+        if (this.tracker.pendingCount > 0) {
+          this.scheduleQueueDrain(limits.proofreadExitDebounceMs);
+        }
+
+        this.refreshStatusBadge(docText);
+      } else if (update.docChanged) {
+        this.refreshStatusBadge();
       }
     }
 
     destroy() {
       this.clearIdleTimer();
-      if (this.exitTimer) {
-        clearTimeout(this.exitTimer);
-        this.exitTimer = null;
-      }
+      this.clearQueueTimer();
       if (this.activeAbort) {
         this.activeAbort.abort();
         this.activeAbort = null;
@@ -604,10 +1079,30 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
         cancelAnimationFrame(this.layoutRaf);
         this.layoutRaf = 0;
       }
+      this.unsubscribeStatus();
       this.view.scrollDOM.removeEventListener("scroll", this.onScroll);
       this.resizeObserver?.disconnect();
       controllers.delete(this.view);
       this.layer.remove();
+    }
+
+    private triggerBatchProofread(): void {
+      const status = getAiCompletionStatusWithRetry();
+      if (!status?.enabled || !hasActiveAiProofreadRules()) {
+        return;
+      }
+      this.clearIdleTimer();
+      const docText = this.view.state.doc.toString();
+      const queued = this.tracker.enqueueAllUnreviewed(
+        docText,
+        getAiProofreadRulesSignature(),
+        getAiCompletionLimits().proofreadMaxParagraphChars
+      );
+      if (queued > 0 || this.tracker.pendingCount > 0) {
+        this.manualBatchActive = true;
+        this.scheduleQueueDrain(40);
+      }
+      this.refreshStatusBadge(docText);
     }
 
     private clearIdleTimer(): void {
@@ -617,11 +1112,18 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
       }
     }
 
+    private clearQueueTimer(): void {
+      if (this.queueTimer) {
+        clearTimeout(this.queueTimer);
+        this.queueTimer = null;
+      }
+    }
+
     private scheduleIdleScan(): void {
       this.clearIdleTimer();
       this.idleTimer = setTimeout(() => {
         this.idleTimer = null;
-        if (!this.view.dom.isConnected || !this.dirtyParagraph) {
+        if (!this.view.dom.isConnected || !this.tracker.hasDirtyRanges) {
           return;
         }
         if (isCmImeActive(this.view)) {
@@ -635,86 +1137,114 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
           }, 450);
           return;
         }
-        const paragraphs = extractMarkdownParagraphs(this.view.state.doc.toString());
-        const caret = this.view.state.selection.main.head;
-        const target =
-          findParagraphAtOffset(paragraphs, caret) ??
-          findParagraphAtOffset(paragraphs, this.dirtyParagraph.from);
-        this.dirtyParagraph = null;
-        if (target) {
-          void this.scanParagraph(target, false);
+        const docText = this.view.state.doc.toString();
+        this.tracker.reconcile({
+          docText,
+          caret: this.view.state.selection.main.head,
+          flushActiveAtCaret: true,
+          rulesSignature: getAiProofreadRulesSignature(),
+          maxParagraphChars: getAiCompletionLimits().proofreadMaxParagraphChars
+        });
+        if (this.tracker.pendingCount > 0) {
+          this.scheduleQueueDrain(20);
         }
+        this.refreshStatusBadge(docText);
       }, getAiCompletionLimits().proofreadIdleDebounceMs);
     }
 
-    private scheduleExitScan(paragraph: MarkdownParagraphBlock): void {
-      if (this.exitTimer) {
-        clearTimeout(this.exitTimer);
+    private scheduleQueueDrain(delayMs: number): void {
+      this.clearQueueTimer();
+      this.queueTimer = setTimeout(() => {
+        this.queueTimer = null;
+        this.drainNextQueuedParagraph();
+      }, Math.max(10, delayMs));
+    }
+
+    private drainNextQueuedParagraph(): void {
+      if (!this.view.dom.isConnected || this.activeAbort) {
+        return;
       }
-      this.exitTimer = setTimeout(() => {
-        this.exitTimer = null;
-        if (!this.view.dom.isConnected) {
-          return;
-        }
-        if (isCmImeActive(this.view)) {
-          onCmImeSettled(this.view, () => this.scheduleExitScan(paragraph));
-          return;
-        }
-        if (isAiInlineForegroundBusy()) {
-          this.exitTimer = setTimeout(() => {
-            this.exitTimer = null;
-            this.scheduleExitScan(paragraph);
-          }, 450);
-          return;
-        }
-        // Re-extract against latest doc so offsets are completely fresh
-        const latestParagraphs = extractMarkdownParagraphs(this.view.state.doc.toString());
-        const fresh =
-          findParagraphAtOffset(latestParagraphs, paragraph.from) ??
-          latestParagraphs.find((item) => item.text === paragraph.text) ??
-          null;
-        if (fresh) {
-          void this.scanParagraph(fresh, false);
-        }
-      }, getAiCompletionLimits().proofreadExitDebounceMs);
+      if (!this.manualBatchActive && !isAiAutoProofreadEnabled()) {
+        this.tracker.clearPending();
+        this.refreshStatusBadge();
+        return;
+      }
+      if (!hasActiveAiProofreadRules()) {
+        this.tracker.clearPending();
+        this.manualBatchActive = false;
+        this.refreshStatusBadge();
+        return;
+      }
+      if (isCmImeActive(this.view)) {
+        onCmImeSettled(this.view, () => this.scheduleQueueDrain(80));
+        return;
+      }
+      if (isAiInlineForegroundBusy()) {
+        this.scheduleQueueDrain(450);
+        return;
+      }
+
+      const nextBlock = this.tracker.dequeueNext(
+        this.view.state.doc.toString(),
+        getAiProofreadRulesSignature(),
+        getAiCompletionLimits().proofreadMaxParagraphChars
+      );
+      if (!nextBlock) {
+        this.manualBatchActive = false;
+        this.refreshStatusBadge();
+        return;
+      }
+      void this.scanParagraph(nextBlock, false);
     }
 
     private async scanParagraph(paragraph: MarkdownParagraphBlock, force: boolean): Promise<void> {
-      if (!force && !isAiAutoProofreadEnabled()) {
+      if (!force && !this.manualBatchActive && !isAiAutoProofreadEnabled()) {
         return;
       }
-      const nonWsLength = paragraph.text.replace(/\s+/g, "").length;
+      if (!hasActiveAiProofreadRules()) {
+        return;
+      }
       const limits = getAiCompletionLimits();
-      if (nonWsLength < MIN_PARAGRAPH_NON_WS_CHARS || paragraph.text.length > limits.proofreadMaxParagraphChars) {
+      if (!isParagraphEligibleForProofread(paragraph.text, limits.proofreadMaxParagraphChars)) {
         return;
       }
 
-      const paraHash = hashText(paragraph.text);
-      if (!force && this.scannedParagraphHashes.has(paraHash)) {
+      const rulesSignature = getAiProofreadRulesSignature();
+      if (!force && sharedReviewedParagraphStore.has(paragraph.text, rulesSignature)) {
+        this.refreshStatusBadge();
         return;
       }
-      this.scannedParagraphHashes.add(paraHash);
-      if (this.scannedParagraphHashes.size > 200) {
-        const oldest = this.scannedParagraphHashes.values().next().value;
-        if (oldest !== undefined) {
-          this.scannedParagraphHashes.delete(oldest);
+
+      // If an automatic background scan is currently running and a manual scan
+      // preempts it, push the interrupted paragraph back to the front of the queue!
+      if (this.activeAbort) {
+        const interrupted = this.activeScanBlock;
+        this.activeAbort.abort();
+        if (interrupted && interrupted.block.text !== paragraph.text) {
+          this.tracker.enqueueParagraph(interrupted.block, interrupted.rulesSignature, {
+            front: true
+          });
         }
       }
 
-      if (this.activeAbort) {
-        this.activeAbort.abort();
-      }
       const controller = new AbortController();
       this.activeAbort = controller;
-      this.scanningBadge.hidden = false;
+      this.activeScanBlock = { block: paragraph, rulesSignature };
+      this.tracker.setScanning(paragraph.text, rulesSignature);
+      this.refreshStatusBadge();
 
-      const docSnapshot = this.view.state.doc;
-      const fullText = docSnapshot.toString();
-      const contextBefore = limits.proofreadContextChars > 0 ? fullText.slice(Math.max(0, paragraph.from - limits.proofreadContextChars), paragraph.from) : "";
-      const contextAfter = limits.proofreadContextChars > 0 ? fullText.slice(
-        paragraph.to,
-        Math.min(fullText.length, paragraph.to + limits.proofreadContextChars)
-      ) : "";
+      const fullText = this.view.state.doc.toString();
+      const contextBefore =
+        limits.proofreadContextChars > 0
+          ? fullText.slice(Math.max(0, paragraph.from - limits.proofreadContextChars), paragraph.from)
+          : "";
+      const contextAfter =
+        limits.proofreadContextChars > 0
+          ? fullText.slice(
+              paragraph.to,
+              Math.min(fullText.length, paragraph.to + limits.proofreadContextChars)
+            )
+          : "";
 
       try {
         const rawIssues = await requestAiParagraphProofread(
@@ -734,10 +1264,14 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
           if (!this.view.dom.isConnected) {
             return;
           }
-          // Locate current paragraph bounds in case minor edits happened elsewhere in the doc
           const currentText = this.view.state.doc.toString();
           let baseOffset = -1;
-          if (this.view.state.doc.sliceString(paragraph.from, Math.min(paragraph.to, this.view.state.doc.length)) === paragraph.text) {
+          if (
+            this.view.state.doc.sliceString(
+              paragraph.from,
+              Math.min(paragraph.to, this.view.state.doc.length)
+            ) === paragraph.text
+          ) {
             baseOffset = paragraph.from;
           } else {
             const idx = currentText.indexOf(paragraph.text);
@@ -774,6 +1308,11 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
             });
           }
 
+          // Mark reviewed in session, and persist to localStorage only when clean (0 unfixed issues)
+          sharedReviewedParagraphStore.markReviewed(paragraph.text, rulesSignature, {
+            persistClean: anchored.length === 0
+          });
+
           this.view.dispatch({
             effects: upsertProofreadIssuesForRange.of({
               rangeFrom: baseOffset,
@@ -781,6 +1320,7 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
               issues: anchored
             })
           });
+          this.refreshStatusBadge();
         };
 
         if (isCmImeActive(this.view)) {
@@ -791,8 +1331,60 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
       } finally {
         if (this.activeAbort === controller) {
           this.activeAbort = null;
-          this.scanningBadge.hidden = true;
+          this.activeScanBlock = null;
+          this.tracker.setScanning(null, rulesSignature);
+          if (this.tracker.pendingCount > 0) {
+            this.scheduleQueueDrain(80);
+          } else {
+            this.manualBatchActive = false;
+          }
+          this.refreshStatusBadge();
         }
+      }
+    }
+
+    private refreshStatusBadge(precomputedDocText?: string): void {
+      if (!this.view.dom.isConnected) {
+        return;
+      }
+      const autoEnabled = isAiAutoProofreadEnabled();
+      const scanning = this.tracker.isScanning;
+      if (!autoEnabled && !scanning && !this.manualBatchActive) {
+        this.statusBadge.hidden = true;
+        return;
+      }
+      if (!hasActiveAiProofreadRules() && !scanning) {
+        this.statusBadge.hidden = true;
+        return;
+      }
+
+      const docText = precomputedDocText ?? this.view.state.doc.toString();
+      const summary = this.tracker.summarizeDocument(
+        docText,
+        getAiProofreadRulesSignature(),
+        getAiCompletionLimits().proofreadMaxParagraphChars
+      );
+
+      if (summary.eligibleCount === 0 && !scanning) {
+        this.statusBadge.hidden = true;
+        return;
+      }
+
+      const unreviewed = Math.max(0, summary.eligibleCount - summary.reviewedCount);
+      this.statusBadge.hidden = false;
+      this.statusBadge.classList.toggle("is-scanning", scanning);
+      this.statusBadge.classList.toggle("is-actionable", !scanning && unreviewed > 0);
+      this.statusBadge.classList.toggle("is-complete", !scanning && unreviewed === 0);
+
+      if (scanning) {
+        this.statusBadge.textContent = `AI 审查中 (${summary.reviewedCount}/${summary.eligibleCount} 段)…`;
+        this.statusBadge.title = "正在按启用规则审查段落";
+      } else if (unreviewed > 0) {
+        this.statusBadge.textContent = `已审 ${summary.reviewedCount}/${summary.eligibleCount} 段 · 审阅未审`;
+        this.statusBadge.title = `还有 ${unreviewed} 个段落未审，点击按序审查全部未审段落`;
+      } else {
+        this.statusBadge.textContent = `已审 ${summary.reviewedCount}/${summary.eligibleCount} 段 ✓`;
+        this.statusBadge.title = "当前文档所有正文段落均已按当前规则审阅";
       }
     }
 
@@ -848,7 +1440,8 @@ const aiProofreadOverlayPlugin = ViewPlugin.fromClass(
 
       const origSpan = document.createElement("span");
       origSpan.className = "cm-ai-proofread-orig";
-      origSpan.textContent = issue.original.length > 18 ? `${issue.original.slice(0, 18)}…` : issue.original;
+      origSpan.textContent =
+        issue.original.length > 18 ? `${issue.original.slice(0, 18)}…` : issue.original;
 
       const arrowSpan = document.createElement("span");
       arrowSpan.className = "cm-ai-proofread-arrow";
@@ -1017,6 +1610,16 @@ export const proofreadActiveParagraphCommand: Command = (view) => {
     return false;
   }
   controller.proofreadParagraphAtCaret(true);
+  return true;
+};
+
+/** Queues and sequentially scans all unreviewed/dirty eligible paragraphs in the active document. */
+export const proofreadAllUnscannedParagraphsCommand: Command = (view) => {
+  const controller = controllers.get(view);
+  if (!controller) {
+    return false;
+  }
+  controller.proofreadAllUnscannedParagraphs();
   return true;
 };
 

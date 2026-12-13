@@ -109,3 +109,78 @@ test("getActiveKeybinding respects later removal entries", () => {
 
   assert.equal(binding, null);
 });
+
+test("AI inline completion shortcuts support Alt+\\ literal syntax, inlineSuggestionVisible gating, and -command unbinding", () => {
+  assert.equal(normalizeKeyString("Alt+\\"), "Alt+Backslash");
+  assert.equal(normalizeKeyString("Ctrl+Right"), "Ctrl+ArrowRight");
+
+  const tabEvent = {
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    altKey: false,
+    code: "Tab",
+    key: "Tab"
+  } as KeyboardEvent;
+
+  const defaultAiBindings = [
+    {
+      key: "Tab",
+      command: "editor.action.inlineSuggest.commit",
+      when: "inlineSuggestionVisible && !inSnippetMode"
+    }
+  ];
+
+  // Hidden ghost text -> Tab does not match inlineSuggest.commit
+  assert.equal(
+    getActiveKeybinding(defaultAiBindings, tabEvent, {
+      inlineSuggestionVisible: false,
+      inSnippetMode: false
+    }),
+    null
+  );
+
+  // Visible ghost text -> Tab matches inlineSuggest.commit
+  assert.equal(
+    getActiveKeybinding(defaultAiBindings, tabEvent, {
+      inlineSuggestionVisible: true,
+      inSnippetMode: false
+    })?.command,
+    "editor.action.inlineSuggest.commit"
+  );
+
+  // User unbinds Tab and rebinds Alt+L to commit ghost text
+  const customizedBindings = [
+    ...defaultAiBindings,
+    { key: "Tab", command: "-editor.action.inlineSuggest.commit" },
+    {
+      key: "Alt+L",
+      command: "editor.action.inlineSuggest.commit",
+      when: "inlineSuggestionVisible && !inSnippetMode"
+    }
+  ];
+
+  assert.equal(
+    getActiveKeybinding(customizedBindings, tabEvent, {
+      inlineSuggestionVisible: true,
+      inSnippetMode: false
+    }),
+    null
+  );
+
+  const altLEvent = {
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    altKey: true,
+    code: "KeyL",
+    key: "l"
+  } as KeyboardEvent;
+  assert.equal(
+    getActiveKeybinding(customizedBindings, altLEvent, {
+      inlineSuggestionVisible: true,
+      inSnippetMode: false
+    })?.command,
+    "editor.action.inlineSuggest.commit"
+  );
+});

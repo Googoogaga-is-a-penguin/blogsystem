@@ -105,6 +105,112 @@ export const DEFAULT_AI_COMPLETION_LIMITS = {
   proofreadExitDebounceMs: 260
 } as const;
 
+export interface AiProofreadRule {
+  id: string;
+  text: string;
+  enabled: boolean;
+}
+
+export const DEFAULT_AI_PROOFREAD_RULES: readonly AiProofreadRule[] = [
+  {
+    id: "typos",
+    text: "错别字、同音别字与常见固定搭配笔误",
+    enabled: true
+  },
+  {
+    id: "grammar",
+    text: "明显语病、成分残缺或句式杂糅",
+    enabled: true
+  },
+  {
+    id: "punctuation",
+    text: "中英文标点混用错误与成对括号/引号缺失",
+    enabled: true
+  },
+  {
+    id: "mixed-script",
+    text: "中英文及专有名词混排笔误与术语前后拼写不一致",
+    enabled: true
+  },
+  {
+    id: "latex-syntax",
+    text: "损坏的 LaTeX 数学语法（如命令拼写错误、花括号或上下标未配对）",
+    enabled: true
+  }
+] as const;
+
+export function cloneDefaultAiProofreadRules(): AiProofreadRule[] {
+  return DEFAULT_AI_PROOFREAD_RULES.map((rule) => ({ ...rule }));
+}
+
+export function normalizeAiProofreadRules(raw: unknown): AiProofreadRule[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const normalized: AiProofreadRule[] = [];
+  const usedIds = new Set<string>();
+
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry = raw[index];
+    let rawId = "";
+    let text = "";
+    let enabled = true;
+
+    if (typeof entry === "string") {
+      text = entry.trim();
+    } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      const record = entry as Record<string, unknown>;
+      if (typeof record.text !== "string") {
+        continue;
+      }
+      text = record.text.trim();
+      if (typeof record.id === "string") {
+        rawId = record.id.trim();
+      }
+      if (typeof record.enabled === "boolean") {
+        enabled = record.enabled;
+      }
+    } else {
+      continue;
+    }
+
+    if (!text) {
+      continue;
+    }
+
+    let id = rawId || `rule-${index + 1}`;
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${rawId || `rule-${index + 1}`}-${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(id);
+    normalized.push({ id, text, enabled });
+  }
+
+  return normalized;
+}
+
+export function resolveActiveAiProofreadRules(
+  rules?: ReadonlyArray<AiProofreadRule>
+): AiProofreadRule[] {
+  const effective = rules ?? DEFAULT_AI_PROOFREAD_RULES;
+  return effective.filter((rule) => rule.enabled && rule.text.trim().length > 0);
+}
+
+export function computeAiProofreadRulesSignature(
+  rules?: ReadonlyArray<AiProofreadRule>
+): string {
+  const activeTexts = resolveActiveAiProofreadRules(rules).map((rule) => rule.text.trim());
+  const joined = activeTexts.join("\n||\n");
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < joined.length; i += 1) {
+    hash ^= joined.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `r${activeTexts.length}-${(hash >>> 0).toString(36)}`;
+}
+
 export interface AiCompletionConfig {
   enabled: boolean;
   baseUrl: string;
@@ -127,6 +233,7 @@ export interface AiCompletionConfig {
   proofreadExitDebounceMs?: number;
   completionThinkingLevel?: AiThinkingLevel;
   proofreadThinkingLevel?: AiThinkingLevel;
+  proofreadRules?: AiProofreadRule[];
 }
 
 export function isAiCompletionProvider(value: unknown): value is AiCompletionProvider {
@@ -192,6 +299,19 @@ export const aiCompletionConfigSchema = {
     proofreadThinkingLevel: {
       type: "string",
       enum: ["none", "low", "medium", "high", "xhigh"]
+    },
+    proofreadRules: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "text", "enabled"],
+        properties: {
+          id: { type: "string", minLength: 1 },
+          text: { type: "string", minLength: 1 },
+          enabled: { type: "boolean" }
+        }
+      }
     }
   }
 } as const;
@@ -296,6 +416,11 @@ export function normalizeAiCompletionConfig(value: unknown): AiCompletionConfig 
   const normalizedProofreadThinking = normalizeThinkingAlias(source.proofreadThinkingLevel);
   if (normalizedProofreadThinking) {
     normalized.proofreadThinkingLevel = normalizedProofreadThinking;
+  }
+
+  const normalizedRules = normalizeAiProofreadRules(source.proofreadRules);
+  if (normalizedRules !== undefined) {
+    normalized.proofreadRules = normalizedRules;
   }
 
   return normalized;

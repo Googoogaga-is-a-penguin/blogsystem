@@ -49,6 +49,31 @@ const DEFAULT_KEYBINDINGS = normalizeEditorConfig({
       key: "Ctrl+E",
       command: "editor.markdown.set_bold",
       when: "editorTextFocus"
+    },
+    {
+      key: "Tab",
+      command: "editor.action.inlineSuggest.commit",
+      when: "inlineSuggestionVisible && !inSnippetMode"
+    },
+    {
+      key: "Ctrl+ArrowRight",
+      command: "editor.action.inlineSuggest.acceptNextWord",
+      when: "inlineSuggestionVisible"
+    },
+    {
+      key: "Escape",
+      command: "editor.action.inlineSuggest.hide",
+      when: "inlineSuggestionVisible && !suggestWidgetVisible && !inSnippetMode"
+    },
+    {
+      key: "Alt+Backslash",
+      command: "editor.action.inlineSuggest.trigger",
+      when: "editorTextFocus"
+    },
+    {
+      key: "Alt+Shift+P",
+      command: "ai.proofreadActiveParagraph",
+      when: "editorTextFocus"
     }
   ]
 }).keybindings;

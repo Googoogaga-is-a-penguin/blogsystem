@@ -6,8 +6,17 @@ import {
 } from "@codemirror/autocomplete";
 import { EditorSelection, Text, Transaction, type ChangeSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { proofreadActiveParagraphCommand } from "./cm-ai-proofread";
-import { acceptAiGhostSuggestion, triggerAiGhostSuggestion } from "./cm-inline-completion";
+import {
+  proofreadActiveParagraphCommand,
+  proofreadAllUnscannedParagraphsCommand
+} from "./cm-ai-proofread";
+import {
+  acceptAiGhostNextWord,
+  acceptAiGhostSuggestion,
+  aiGhostSuggestionField,
+  clearAiGhostSuggestion,
+  triggerAiGhostSuggestion
+} from "./cm-inline-completion";
 import {
   insertCmSnippet,
   isCmSnippetActive,
@@ -345,7 +354,7 @@ export function createCmEditorHandle(getView: () => EditorView | null): CmEditor
     trigger: (_source, commandId, args) => {
       const view = getView();
       if (!view) {
-        return;
+        return false;
       }
       switch (commandId) {
         case "type": {
@@ -354,36 +363,39 @@ export function createCmEditorHandle(getView: () => EditorView | null): CmEditor
             ...view.state.replaceSelection(text),
             annotations: Transaction.userEvent.of("input.type")
           });
-          break;
+          return true;
         }
         case "editor.action.triggerSuggest":
           startCompletion(view);
-          break;
+          return true;
         case "hideSuggestWidget":
           closeCompletion(view);
-          break;
+          return true;
         case "acceptSelectedSuggestion":
-          acceptCompletion(view);
-          break;
+          return acceptCompletion(view);
         case "jumpToNextSnippetPlaceholder":
-          nextCmSnippetField({ dispatch: view.dispatch, state: view.state });
-          break;
+          return nextCmSnippetField({ dispatch: view.dispatch, state: view.state });
         case "jumpToPrevSnippetPlaceholder":
-          prevCmSnippetField({ dispatch: view.dispatch, state: view.state });
-          break;
+          return prevCmSnippetField({ dispatch: view.dispatch, state: view.state });
         case "editor.action.inlineSuggest.trigger":
-          triggerAiGhostSuggestion(view);
-          break;
+        case "ai.triggerInlineCompletion":
+          return triggerAiGhostSuggestion(view);
         case "editor.action.inlineSuggest.commit":
-          acceptAiGhostSuggestion(view);
-          break;
+          return acceptAiGhostSuggestion(view);
+        case "editor.action.inlineSuggest.acceptNextWord":
+          return acceptAiGhostNextWord(view);
+        case "editor.action.inlineSuggest.hide":
+          return clearAiGhostSuggestion(view);
         case "ai.proofreadActiveParagraph":
-          proofreadActiveParagraphCommand(view);
-          break;
+        case "editor.action.aiProofreadParagraph":
+          return proofreadActiveParagraphCommand(view);
+        case "ai.proofreadDocument":
+        case "editor.action.aiProofreadDocument":
+          return proofreadAllUnscannedParagraphsCommand(view);
         default:
           // Monaco-specific command ids (e.g. editor.action.copyLinesDownAction)
           // have no CM equivalent yet: deliberate silent no-op.
-          break;
+          return false;
       }
     },
 
@@ -499,8 +511,10 @@ export function createCmEditorHandle(getView: () => EditorView | null): CmEditor
     // DOM-observed lifecycle closely enough for when-context gating).
     getEditorFeatureState: () => {
       const view = getView();
+      const ghost = view ? view.state.field(aiGhostSuggestionField, false) : null;
       return {
-        suggestWidgetVisible: view ? completionStatus(view.state) !== null : false
+        suggestWidgetVisible: view ? completionStatus(view.state) !== null : false,
+        inlineSuggestionVisible: Boolean(ghost && ghost.text.length > 0)
       };
     }
   };

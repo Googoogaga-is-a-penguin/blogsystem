@@ -353,6 +353,7 @@ export interface WorkbenchApi {
   showSidebarModule: (moduleId: PaneGroupId, paneId?: string) => void;
   showReopenWithEditor: () => void;
   proofreadActiveParagraph?: () => void;
+  proofreadDocument?: () => void;
   showAiSettings?: () => void;
   showThemePicker: () => void;
   startThemeGroupCreate: () => void;

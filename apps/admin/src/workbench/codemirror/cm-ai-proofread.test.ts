@@ -10,11 +10,28 @@ import {
   dismissProofreadIssue,
   extractMarkdownParagraphs,
   findParagraphAtOffset,
+  ParagraphProofreadTracker,
+  REVIEWED_PARAGRAPHS_STORAGE_KEY,
+  ReviewedParagraphStore,
   resolveProofreadCardPlacements,
   setHoveredProofreadIssue,
   upsertProofreadIssuesForRange,
-  type AiProofreadAnchorIssue
+  type AiProofreadAnchorIssue,
+  type ProofreadStorageLike
 } from "./cm-ai-proofread";
+
+function createMemoryStorage(): ProofreadStorageLike & { map: Map<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    map,
+    getItem(key: string) {
+      return map.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      map.set(key, value);
+    }
+  };
+}
 
 test("extractMarkdownParagraphs extracts prose blocks while skipping frontmatter, code, math, headings, and tables", () => {
   const doc = [
@@ -93,8 +110,6 @@ test("aiProofreadStateField maps issue offsets through document edits and drops 
 
   assert.equal(state.field(aiProofreadStateField).issues.length, 2);
 
-  // Insert 3 characters at the start -> both issues shift right by +3 if untouched
-  // Wait: inserting at 0 with mapPos(0, 1) shifts i1.from from 0 to 3!
   state = state.update({
     changes: { from: 0, insert: "注意：" }
   }).state;
@@ -142,13 +157,11 @@ test("hover preview state and applyProofreadIssueFix apply replacement immediate
     })
   }).state;
 
-  // Hover activates hoveredIssueId
   state = state.update({
     effects: setHoveredProofreadIssue.of("fix-1")
   }).state;
   assert.equal(state.field(aiProofreadStateField).hoveredIssueId, "fix-1");
 
-  // Fake EditorView interface backed by `state`
   const fakeView = {
     get state() {
       return state;
@@ -164,7 +177,6 @@ test("hover preview state and applyProofreadIssueFix apply replacement immediate
   assert.equal(state.field(aiProofreadStateField).issues.length, 0);
   assert.equal(state.field(aiProofreadStateField).hoveredIssueId, null);
 
-  // Dismissing an issue also clears it cleanly
   state = state.update({
     effects: dismissProofreadIssue.of("nonexistent")
   }).state;
@@ -182,4 +194,111 @@ test("resolveProofreadCardPlacements stacks nearby right-edge cards without vert
     { id: "c2", top: 96 },
     { id: "c3", top: 180 }
   ]);
+});
+
+test("ParagraphProofreadTracker queues multi-paragraph pastes and rapid A -> B -> C edits without dropping earlier paragraphs", () => {
+  const storage = createMemoryStorage();
+  const store = new ReviewedParagraphStore(storage, 100);
+  const tracker = new ParagraphProofreadTracker(store);
+  const rulesSig = "r5-default";
+  const maxChars = 4000;
+
+  // Simulate pasting 3 paragraphs at once where cursor ends at the end of paragraph 3
+  const pasted = [
+    "第一段粘贴的正文包含足够长度的学术推导说明文字。",
+    "",
+    "第二段粘贴的正文同样包含完整的收敛速率与方差边界分析。",
+    "",
+    "第三段粘贴的正文目前光标仍然停留在末尾等待继续输入。"
+  ].join("\n");
+
+  let state = EditorState.create({ doc: "" });
+  const trPaste = state.update({
+    changes: { from: 0, insert: pasted },
+    selection: { anchor: pasted.length }
+  });
+  state = trPaste.state;
+
+  tracker.recordUserEditChanges(trPaste.changes);
+  const rec1 = tracker.reconcile({
+    docText: state.doc.toString(),
+    caret: state.selection.main.head,
+    rulesSignature: rulesSig,
+    maxParagraphChars: maxChars
+  });
+
+  // Paragraphs 1 & 2 already exited -> queued immediately; Paragraph 3 has caret -> active dirty
+  assert.equal(rec1.newlyQueuedCount, 2);
+  assert.equal(tracker.pendingCount, 2);
+  assert.ok(rec1.activeDirtyParagraph?.text.startsWith("第三段"));
+
+  // Idle timer fires while caret rests in paragraph 3 -> paragraph 3 flushes into queue too
+  const recIdle = tracker.reconcile({
+    docText: state.doc.toString(),
+    caret: state.selection.main.head,
+    flushActiveAtCaret: true,
+    rulesSignature: rulesSig,
+    maxParagraphChars: maxChars
+  });
+  assert.equal(recIdle.newlyQueuedCount, 1);
+  assert.equal(tracker.pendingCount, 3);
+
+  // Drain all 3 paragraphs in FIFO order and mark reviewed
+  const first = tracker.dequeueNext(state.doc.toString(), rulesSig, maxChars);
+  assert.ok(first?.text.startsWith("第一段"));
+  tracker.setScanning(first!.text, rulesSig);
+  assert.equal(
+    tracker.summarizeDocument(state.doc.toString(), rulesSig, maxChars).scanningCount,
+    1
+  );
+  store.markReviewed(first!.text, rulesSig, { persistClean: true });
+  tracker.setScanning(null, rulesSig);
+
+  const second = tracker.dequeueNext(state.doc.toString(), rulesSig, maxChars);
+  assert.ok(second?.text.startsWith("第二段"));
+  store.markReviewed(second!.text, rulesSig, { persistClean: false }); // e.g. had unfixed typo
+
+  const third = tracker.dequeueNext(state.doc.toString(), rulesSig, maxChars);
+  assert.ok(third?.text.startsWith("第三段"));
+  store.markReviewed(third!.text, rulesSig, { persistClean: true });
+
+  assert.equal(tracker.dequeueNext(state.doc.toString(), rulesSig, maxChars), null);
+  assert.deepEqual(tracker.summarizeDocument(state.doc.toString(), rulesSig, maxChars), {
+    eligibleCount: 3,
+    reviewedCount: 3,
+    dirtyCount: 0,
+    unscannedCount: 0,
+    scanningCount: 0
+  });
+
+  // Reloading from localStorage remembers clean paragraphs (1 & 3), while unfixed paragraph 2 becomes unscanned again!
+  assert.ok(storage.map.get(REVIEWED_PARAGRAPHS_STORAGE_KEY));
+  const reloadedStore = new ReviewedParagraphStore(storage, 100);
+  const reloadedTracker = new ParagraphProofreadTracker(reloadedStore);
+  assert.deepEqual(reloadedTracker.summarizeDocument(state.doc.toString(), rulesSig, maxChars), {
+    eligibleCount: 3,
+    reviewedCount: 2,
+    dirtyCount: 0,
+    unscannedCount: 1,
+    scanningCount: 0
+  });
+
+  // Batch review queues only the 1 unreviewed paragraph
+  const batchAdded = reloadedTracker.enqueueAllUnreviewed(state.doc.toString(), rulesSig, maxChars);
+  assert.equal(batchAdded, 1);
+  const onlyUnreviewed = reloadedTracker.dequeueNext(state.doc.toString(), rulesSig, maxChars);
+  assert.ok(onlyUnreviewed?.text.startsWith("第二段"));
+
+  // Changing proofreadRules signature immediately invalidates reviewed status for all paragraphs
+  const updatedRulesSig = "r4-custom-rules";
+  assert.deepEqual(
+    reloadedTracker.summarizeDocument(state.doc.toString(), updatedRulesSig, maxChars),
+    {
+      eligibleCount: 3,
+      reviewedCount: 0,
+      dirtyCount: 0,
+      unscannedCount: 3,
+      scanningCount: 0
+    }
+  );
 });

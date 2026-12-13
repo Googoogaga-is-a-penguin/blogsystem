@@ -190,13 +190,26 @@ function addCursorOnLine(direction: 1 | -1): Command {
   };
 }
 
+/**
+ * When `useEditorIntegration` attaches its capture-phase `keybindings.json`
+ * dispatcher to an article editor DOM, it marks `dataset.customKeybindingsManaged = "true"`.
+ * In that mode, AI inline-completion & proofread bindings (`Tab`, `Ctrl+ArrowRight`,
+ * `Escape`, `Alt+Backslash`, `Alt+Shift+P`) are owned by `DEFAULT_KEYBINDINGS` +
+ * `config/keybindings.json`, so unbinding (e.g. `-editor.action.inlineSuggest.commit`)
+ * or remapping them cleanly falls through to standard CodeMirror commands!
+ * Standalone CodeMirror instances (e.g. unit tests) keep the built-in bindings active.
+ */
+function isManagedByCustomKeybindings(view: EditorView): boolean {
+  return view.dom.dataset.customKeybindingsManaged === "true";
+}
+
 const workbenchKeymap = [
   { key: "Enter", run: (view: EditorView) => completionAwareEnter(view) },
   {
     key: "Tab",
     run: (view: EditorView) =>
       nextSnippetFieldCommand(view) ||
-      acceptAiGhostSuggestion(view) ||
+      (!isManagedByCustomKeybindings(view) && acceptAiGhostSuggestion(view)) ||
       acceptCompletion(view) ||
       // Monaco `tabCompletion: "on"` equivalent: document-word completion.
       tabCompleteFromDocument(view) ||
@@ -209,9 +222,22 @@ const workbenchKeymap = [
   { key: "Ctrl-d", run: selectNextOccurrenceCommand, preventDefault: true },
   { key: "Ctrl-Alt-ArrowUp", run: addCursorOnLine(-1), preventDefault: true },
   { key: "Ctrl-Alt-ArrowDown", run: addCursorOnLine(1), preventDefault: true },
-  { key: "Ctrl-ArrowRight", run: acceptAiGhostNextWord },
-  { key: "Alt-\\", run: triggerAiGhostSuggestion, preventDefault: true },
-  { key: "Alt-Shift-p", run: proofreadActiveParagraphCommand, preventDefault: true },
+  {
+    key: "Ctrl-ArrowRight",
+    run: (view: EditorView) => !isManagedByCustomKeybindings(view) && acceptAiGhostNextWord(view)
+  },
+  {
+    key: "Alt-\\",
+    run: (view: EditorView) =>
+      !isManagedByCustomKeybindings(view) && triggerAiGhostSuggestion(view),
+    preventDefault: true
+  },
+  {
+    key: "Alt-Shift-p",
+    run: (view: EditorView) =>
+      !isManagedByCustomKeybindings(view) && proofreadActiveParagraphCommand(view),
+    preventDefault: true
+  },
   // The CM search panel ships its own replace row, so Ctrl-H opens the same panel.
   { key: "Ctrl-f", run: openSearchPanel, preventDefault: true },
   { key: "Ctrl-h", run: openSearchPanel, preventDefault: true }
@@ -234,6 +260,9 @@ export const cmKeymap: Extension = [
     ...defaultKeymap,
     // Lower priority than completionKeymap's Escape (close panel first).
     { key: "Escape", run: clearCmSnippet },
-    { key: "Escape", run: clearAiGhostSuggestion }
+    {
+      key: "Escape",
+      run: (view: EditorView) => !isManagedByCustomKeybindings(view) && clearAiGhostSuggestion(view)
+    }
   ])
 ];

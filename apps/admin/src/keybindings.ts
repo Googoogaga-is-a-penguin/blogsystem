@@ -90,6 +90,23 @@ function normalizeKeyPart(rawPart: string): string | null {
     return upper;
   }
 
+  const punctuationAliases: Record<string, string> = {
+    "\\": "Backslash",
+    "/": "Slash",
+    "-": "Minus",
+    "=": "Equal",
+    "`": "Backquote",
+    "[": "BracketLeft",
+    "]": "BracketRight",
+    ";": "Semicolon",
+    "'": "Quote",
+    ",": "Comma",
+    ".": "Period"
+  };
+  if (punctuationAliases[trimmed]) {
+    return punctuationAliases[trimmed];
+  }
+
   const canonical = codeToKeyMap[trimmed] ?? codeToKeyMap[`${trimmed[0]?.toUpperCase() ?? ""}${trimmed.slice(1)}`];
   return canonical ?? null;
 }

@@ -204,6 +204,10 @@ export function useWorkbenchApi({
       editorRef.current?.trigger("keyboard", "ai.proofreadActiveParagraph", {});
       editorRef.current?.focus();
     },
+    proofreadDocument: () => {
+      editorRef.current?.trigger("keyboard", "ai.proofreadDocument", {});
+      editorRef.current?.focus();
+    },
     showAiSettings: () => setAiSettingsOpen?.(true),
     showReopenWithEditor: () => openPalette("editors"),
     showThemePicker: () => openPalette("themes"),

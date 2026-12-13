@@ -1,6 +1,10 @@
 import {
+  cloneDefaultAiProofreadRules,
+  computeAiProofreadRulesSignature,
   DEFAULT_AI_COMPLETION_LIMITS,
-  type AiCompletionProvider
+  resolveActiveAiProofreadRules,
+  type AiCompletionProvider,
+  type AiProofreadRule
 } from "@blog-system/content-core";
 
 import {
@@ -29,6 +33,8 @@ export interface AiCompletionStatus {
   inlineCompletion: boolean;
   autoProofread: boolean;
   limits: AiCompletionLimits;
+  proofreadRules: AiProofreadRule[];
+  proofreadRulesSignature: string;
 }
 
 export interface AiCompletionRequestInput {
@@ -54,6 +60,8 @@ const DEFAULT_LIMITS: AiCompletionLimits = {
   proofreadExitDebounceMs: DEFAULT_AI_COMPLETION_LIMITS.proofreadExitDebounceMs
 };
 
+const DEFAULT_RULES_SIGNATURE = computeAiProofreadRulesSignature(undefined);
+
 const DISABLED_STATUS: AiCompletionStatus = {
   enabled: false,
   provider: "openai",
@@ -61,7 +69,9 @@ const DISABLED_STATUS: AiCompletionStatus = {
   baseUrl: "",
   inlineCompletion: false,
   autoProofread: false,
-  limits: DEFAULT_LIMITS
+  limits: DEFAULT_LIMITS,
+  proofreadRules: cloneDefaultAiProofreadRules(),
+  proofreadRulesSignature: DEFAULT_RULES_SIGNATURE
 };
 
 let cachedStatus: AiCompletionStatus | null = null;
@@ -86,6 +96,11 @@ export function subscribeAiCompletionStatus(
 }
 
 export function applyAiCompletionPayload(payload: AiCompletionConfigPayload): AiCompletionStatus {
+  const proofreadRules = payload.value.proofreadRules
+    ? payload.value.proofreadRules.map((rule) => ({ ...rule }))
+    : cloneDefaultAiProofreadRules();
+  const proofreadRulesSignature = computeAiProofreadRulesSignature(payload.value.proofreadRules);
+
   cachedStatus = {
     enabled: payload.status.enabled,
     provider: payload.status.provider ?? payload.value.provider,
@@ -111,7 +126,9 @@ export function applyAiCompletionPayload(payload: AiCompletionConfigPayload): Ai
       proofreadExitDebounceMs:
         payload.value.proofreadExitDebounceMs ??
         DEFAULT_AI_COMPLETION_LIMITS.proofreadExitDebounceMs
-    }
+    },
+    proofreadRules,
+    proofreadRulesSignature
   };
   lastRefreshFailedAt = null;
   notifyStatusListeners();
@@ -168,6 +185,14 @@ export function isAiInlineCompletionEnabled(): boolean {
 export function isAiAutoProofreadEnabled(): boolean {
   const status = getAiCompletionStatusWithRetry();
   return Boolean(status?.enabled && status.autoProofread);
+}
+
+export function getAiProofreadRulesSignature(): string {
+  return cachedStatus?.proofreadRulesSignature ?? DEFAULT_RULES_SIGNATURE;
+}
+
+export function hasActiveAiProofreadRules(): boolean {
+  return resolveActiveAiProofreadRules(cachedStatus?.proofreadRules).length > 0;
 }
 
 /**

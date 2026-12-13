@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  computeAiProofreadRulesSignature,
+  DEFAULT_AI_PROOFREAD_RULES,
   isAiThinkingLevel,
   matchesSnippetScope,
+  resolveActiveAiProofreadRules,
   normalizeAiCompletionConfig,
   parseJsoncConfig,
   parseSnippetConfigValue,
@@ -218,4 +221,40 @@ test("normalizeAiCompletionConfig supports opencode-go and antigravity-acp witho
   assert.deepEqual(acpConfig.acpArgs, ["acp"]);
   assert.equal(acpConfig.completionThinkingLevel, "low");
   assert.equal(acpConfig.proofreadThinkingLevel, "xhigh");
+});
+
+test("normalizeAiCompletionConfig normalizes custom proofreadRules, supports empty/disabled lists, and computes rule signatures", () => {
+  const sigDefault = computeAiProofreadRulesSignature();
+  assert.equal(resolveActiveAiProofreadRules().length, DEFAULT_AI_PROOFREAD_RULES.length);
+
+  const custom = normalizeAiCompletionConfig({
+    enabled: true,
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-5-mini",
+    proofreadRules: [
+      { id: "r1", text: "  禁止使用第一人称“我”，统一改为“本文”  ", enabled: true },
+      { id: "r1", text: "检查数学符号集定义一致性", enabled: false },
+      { id: "empty", text: "   ", enabled: true },
+      "统一将 iff 写为当且仅当"
+    ]
+  });
+
+  assert.deepEqual(custom.proofreadRules, [
+    { id: "r1", text: "禁止使用第一人称“我”，统一改为“本文”", enabled: true },
+    { id: "r1-2", text: "检查数学符号集定义一致性", enabled: false },
+    { id: "rule-4", text: "统一将 iff 写为当且仅当", enabled: true }
+  ]);
+  assert.equal(resolveActiveAiProofreadRules(custom.proofreadRules).length, 2);
+  const sigCustom = computeAiProofreadRulesSignature(custom.proofreadRules);
+  assert.notEqual(sigCustom, sigDefault);
+
+  // Explicit empty rule array is preserved when user deletes all rules
+  const cleared = normalizeAiCompletionConfig({
+    enabled: true,
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-5-mini",
+    proofreadRules: []
+  });
+  assert.deepEqual(cleared.proofreadRules, []);
+  assert.equal(resolveActiveAiProofreadRules(cleared.proofreadRules).length, 0);
 });

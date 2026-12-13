@@ -3,14 +3,18 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import {
+  computeAiProofreadRulesSignature,
   DEFAULT_AI_COMPLETION_LIMITS,
   getErrorMessage,
   isAiCompletionProvider,
   isAiOpenAiWireFormat,
   isAiThinkingLevel,
+  normalizeAiProofreadRules,
+  resolveActiveAiProofreadRules,
   type AiCompletionConfig,
   type AiCompletionProvider,
   type AiOpenAiWireFormat,
+  type AiProofreadRule,
   type AiThinkingLevel
 } from "@blog-system/content-core";
 
@@ -111,6 +115,7 @@ interface EffectiveAiCompletionSettings {
   proofreadContextChars: number;
   completionThinkingLevel: AiThinkingLevel;
   proofreadThinkingLevel: AiThinkingLevel;
+  proofreadRules?: AiProofreadRule[];
 }
 
 const AI_COMPLETION_CONFIG_FILE = "ai-completion.local.json";
@@ -235,6 +240,34 @@ function validateAndNormalizeAiConfig(raw: unknown): AiCompletionConfig {
     );
   }
 
+  if (raw.proofreadRules !== undefined) {
+    if (!Array.isArray(raw.proofreadRules)) {
+      throw new ConfigValidationError(
+        'AI completion config requires "proofreadRules" to be an array when provided.'
+      );
+    }
+    for (const entry of raw.proofreadRules) {
+      if (typeof entry === "string") {
+        continue;
+      }
+      if (!isObject(entry) || typeof entry.text !== "string") {
+        throw new ConfigValidationError(
+          'AI completion config requires each entry in "proofreadRules" to be a string or an object with a string "text" field.'
+        );
+      }
+      if (entry.id !== undefined && typeof entry.id !== "string") {
+        throw new ConfigValidationError(
+          'AI completion config requires "proofreadRules[].id" to be a string when provided.'
+        );
+      }
+      if (entry.enabled !== undefined && typeof entry.enabled !== "boolean") {
+        throw new ConfigValidationError(
+          'AI completion config requires "proofreadRules[].enabled" to be a boolean when provided.'
+        );
+      }
+    }
+  }
+
   const normalized: AiCompletionConfig = {
     enabled: raw.enabled,
     baseUrl: raw.baseUrl,
@@ -301,6 +334,12 @@ function validateAndNormalizeAiConfig(raw: unknown): AiCompletionConfig {
   }
   if (raw.proofreadThinkingLevel !== undefined) {
     normalized.proofreadThinkingLevel = raw.proofreadThinkingLevel;
+  }
+  if (Array.isArray(raw.proofreadRules)) {
+    const normalizedRules = normalizeAiProofreadRules(raw.proofreadRules);
+    if (normalizedRules !== undefined) {
+      normalized.proofreadRules = normalizedRules;
+    }
   }
 
   return normalized;
@@ -484,7 +523,8 @@ function resolveEffectiveSettingsFromConfig(config: AiCompletionConfig): Effecti
     proofreadContextChars:
       config.proofreadContextChars ?? DEFAULT_AI_COMPLETION_LIMITS.proofreadContextChars,
     completionThinkingLevel,
-    proofreadThinkingLevel
+    proofreadThinkingLevel,
+    proofreadRules: config.proofreadRules
   };
 }
 
@@ -538,7 +578,10 @@ function buildAiCompletionPrompt(
 
 function buildAiProofreadPrompt(
   input: AiProofreadInput,
-  settings: Pick<EffectiveAiCompletionSettings, "proofreadMaxTokens" | "proofreadContextChars">
+  settings: Pick<
+    EffectiveAiCompletionSettings,
+    "proofreadMaxTokens" | "proofreadContextChars" | "proofreadRules"
+  >
 ): PromptPair {
   const ctxLimit = Math.max(0, settings.proofreadContextChars);
   const before =
@@ -550,10 +593,16 @@ function buildAiProofreadPrompt(
       ? `\n<context_after>\n${input.contextAfter.slice(0, ctxLimit)}\n</context_after>`
       : "";
 
+  const activeRules = resolveActiveAiProofreadRules(settings.proofreadRules);
+  const formattedRules = activeRules.map((rule, index) => `${index + 1}. ${rule.text.trim()}`);
+
   return {
     system: [
       "你是专业的 Markdown + LaTeX 学术与技术写作审校助手。",
-      "请仅检查 <target_paragraph> 内的错别字、明显语病、标点搭配错误、中英文混排笔误，或损坏的 LaTeX 语法（如命令拼写错误、括号未配对）。",
+      "请严格仅按照以下已启用的审核规则检查 <target_paragraph>（未列出的规则一律忽略）：",
+      "<review_rules>",
+      ...formattedRules,
+      "</review_rules>",
       "严格保留作者文风与合法的数学公式；若无确切问题，无需展开长篇推敲，立即返回空数组 {\"issues\":[]}。",
       "只输出严格合法的 JSON（不要代码围栏、不要任何额外说明）：",
       '{"issues":[{"original":"段落内需替换的精确原文字段","replacement":"修复后的文本","reason":"简短审查原因(18字以内)","severity":"error|warning|suggestion"}]}'
@@ -1935,10 +1984,12 @@ export async function proofreadAiParagraph(
   const settings = await resolveEffectiveSettings(configRoot);
   validateReadySettings(settings);
 
-  if (!settings.autoProofread || !input.paragraph.trim()) {
+  const activeRules = resolveActiveAiProofreadRules(settings.proofreadRules);
+  if (!settings.autoProofread || !input.paragraph.trim() || activeRules.length === 0) {
     return { issues: [] };
   }
 
+  const rulesSignature = computeAiProofreadRulesSignature(settings.proofreadRules);
   const cacheKey = crypto
     .createHash("sha1")
     .update(
@@ -1948,6 +1999,7 @@ export async function proofreadAiParagraph(
         settings.model,
         settings.proofreadThinkingLevel,
         settings.proofreadContextChars,
+        rulesSignature,
         input.paragraph,
         (input.contextBefore ?? "").slice(-Math.max(0, settings.proofreadContextChars)),
         (input.contextAfter ?? "").slice(0, Math.max(0, settings.proofreadContextChars))

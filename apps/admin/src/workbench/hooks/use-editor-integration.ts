@@ -79,7 +79,6 @@ function isSuppressedDefaultEditorCommand(command: string, context: Record<strin
     case "acceptSelectedSuggestion":
       return context.suggestWidgetVisible === true;
     case "editor.action.triggerSuggest":
-    case "editor.action.inlineSuggest.commit":
     case "editor.action.copyLinesDownAction":
     case "markdown.extension.onCopyLineDown":
     case "editor.action.copyLinesUpAction":
@@ -344,7 +343,7 @@ export function useEditorIntegration({
         notebookOutputFocused: false,
         inInlineEditsPreviewEditor: false,
         inlineEditIsVisible: false,
-        inlineSuggestionVisible: false,
+        inlineSuggestionVisible: featureState?.inlineSuggestionVisible ?? false,
         inlineSuggestionHasIndentationLessThanTabSize: false,
         tabShouldAcceptInlineEdit: false,
         inSnippetMode: snippetController?.isInSnippet?.() ?? false,
@@ -406,10 +405,10 @@ export function useEditorIntegration({
       if (
         keybinding.command === "hideSuggestWidget" ||
         keybinding.command === "acceptSelectedSuggestion" ||
-        keybinding.command.startsWith("editor.")
+        keybinding.command.startsWith("editor.") ||
+        keybinding.command.startsWith("ai.")
       ) {
-        editor.trigger("keyboard", keybinding.command, keybinding.args ?? {});
-        return true;
+        return editor.trigger("keyboard", keybinding.command, keybinding.args ?? {}) !== false;
       }
 
       return false;
@@ -598,12 +597,22 @@ export function useEditorIntegration({
         }
       }
     };
+    if (domNode) {
+      if (isArticleDocument(activeDocument)) {
+        domNode.dataset.customKeybindingsManaged = "true";
+      } else {
+        delete domNode.dataset.customKeybindingsManaged;
+      }
+    }
     domNode?.addEventListener("keydown", keydownListener, true);
     window.addEventListener("paste", pasteListener, true);
     return () => {
       typeDisposable.dispose();
       snippetContentDisposable.dispose();
       snippetCursorDisposable.dispose();
+      if (domNode) {
+        delete domNode.dataset.customKeybindingsManaged;
+      }
       domNode?.removeEventListener("keydown", keydownListener, true);
       window.removeEventListener("paste", pasteListener, true);
     };

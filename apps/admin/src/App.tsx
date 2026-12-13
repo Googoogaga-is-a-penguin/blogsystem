@@ -1248,6 +1248,7 @@ export function App() {
           initialPayload={aiCompletionConfigPayload}
           onClose={() => setAiSettingsOpen(false)}
           onOpenJsonConfig={() => void openConfigDocument("aiCompletion")}
+          onOpenKeybindingsConfig={() => void openConfigDocument("keybindings")}
           onSaved={(savedPayload) => {
             setAiCompletionConfigPayload(savedPayload);
             draftValuesRef.current["config:aiCompletion"] = savedPayload.raw;

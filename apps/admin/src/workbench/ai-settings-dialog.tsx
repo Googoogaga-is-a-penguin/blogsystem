@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  cloneDefaultAiProofreadRules,
   DEFAULT_AI_COMPLETION_LIMITS,
   getErrorMessage,
+  normalizeAiProofreadRules,
   type AiCompletionConfig,
   type AiCompletionProvider,
   type AiOpenAiWireFormat,
+  type AiProofreadRule,
   type AiThinkingLevel
 } from "@blog-system/content-core";
 
@@ -23,6 +26,7 @@ interface AiSettingsDialogProps {
   initialPayload: AiCompletionConfigPayload | null;
   onClose: () => void;
   onOpenJsonConfig: () => void;
+  onOpenKeybindingsConfig?: () => void;
   onSaved: (payload: AiCompletionConfigPayload) => void;
 }
 
@@ -69,6 +73,7 @@ export function AiSettingsDialog({
   initialPayload,
   onClose,
   onOpenJsonConfig,
+  onOpenKeybindingsConfig,
   onSaved
 }: AiSettingsDialogProps) {
   const [loading, setLoading] = useState(!initialPayload);
@@ -151,6 +156,12 @@ export function AiSettingsDialog({
   const [proofreadThinkingLevel, setProofreadThinkingLevel] = useState<AiThinkingLevel>(
     initialPayload?.value.proofreadThinkingLevel ?? "medium"
   );
+  const [proofreadRules, setProofreadRules] = useState<AiProofreadRule[]>(
+    () =>
+      normalizeAiProofreadRules(initialPayload?.value.proofreadRules) ??
+      cloneDefaultAiProofreadRules()
+  );
+  const [newRuleText, setNewRuleText] = useState("");
 
   // OpenCode Go OAuth state
   const [goAuth, setGoAuth] = useState<OpenCodeGoAuthStatus | null>(null);
@@ -237,6 +248,10 @@ export function AiSettingsDialog({
         );
         setCompletionThinkingLevel(payload.value.completionThinkingLevel ?? "none");
         setProofreadThinkingLevel(payload.value.proofreadThinkingLevel ?? "medium");
+        setProofreadRules(
+          normalizeAiProofreadRules(payload.value.proofreadRules) ??
+            cloneDefaultAiProofreadRules()
+        );
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -585,9 +600,58 @@ export function AiSettingsDialog({
         5000
       ),
       completionThinkingLevel,
-      proofreadThinkingLevel
+      proofreadThinkingLevel,
+      proofreadRules:
+        normalizeAiProofreadRules(
+          newRuleText.trim()
+            ? [
+                ...proofreadRules,
+                {
+                  id: `custom-${Date.now().toString(36)}`,
+                  text: newRuleText.trim(),
+                  enabled: true
+                }
+              ]
+            : proofreadRules
+        ) ?? []
     };
     return `${JSON.stringify(nextConfig, null, 2)}\n`;
+  };
+
+  const enabledRulesCount = useMemo(
+    () => proofreadRules.filter((rule) => rule.enabled && rule.text.trim().length > 0).length,
+    [proofreadRules]
+  );
+
+  const handleToggleRule = (id: string, nextEnabled: boolean) => {
+    setProofreadRules((current) =>
+      current.map((rule) => (rule.id === id ? { ...rule, enabled: nextEnabled } : rule))
+    );
+  };
+
+  const handleEditRuleText = (id: string, nextText: string) => {
+    setProofreadRules((current) =>
+      current.map((rule) => (rule.id === id ? { ...rule, text: nextText } : rule))
+    );
+  };
+
+  const handleDeleteRule = (id: string) => {
+    setProofreadRules((current) => current.filter((rule) => rule.id !== id));
+  };
+
+  const handleAddRule = () => {
+    const trimmed = newRuleText.trim();
+    if (!trimmed) {
+      return;
+    }
+    const id = `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    setProofreadRules((current) => [...current, { id, text: trimmed, enabled: true }]);
+    setNewRuleText("");
+  };
+
+  const handleResetDefaultRules = () => {
+    setProofreadRules(cloneDefaultAiProofreadRules());
+    setNewRuleText("");
   };
 
   const handleTestConnection = async () => {
@@ -660,16 +724,30 @@ export function AiSettingsDialog({
       <div className="dialog-card ai-settings-dialog" role="dialog" aria-modal="true">
         <div className="ai-settings-header">
           <h2>AI 设置</h2>
-          <button
-            className="action-button ghost"
-            onClick={() => {
-              onClose();
-              onOpenJsonConfig();
-            }}
-            type="button"
-          >
-            JSON
-          </button>
+          <div className="ai-settings-header__actions">
+            {onOpenKeybindingsConfig ? (
+              <button
+                className="action-button ghost"
+                onClick={() => {
+                  onClose();
+                  onOpenKeybindingsConfig();
+                }}
+                type="button"
+              >
+                快捷键
+              </button>
+            ) : null}
+            <button
+              className="action-button ghost"
+              onClick={() => {
+                onClose();
+                onOpenJsonConfig();
+              }}
+              type="button"
+            >
+              JSON
+            </button>
+          </div>
         </div>
 
         {loading ? (
@@ -1043,6 +1121,70 @@ export function AiSettingsDialog({
                     </div>
                   </div>
                 </div>
+
+                <details className="ai-advanced-details ai-rules-details">
+                  <summary>
+                    段落审核规则 ({enabledRulesCount}/{proofreadRules.length})
+                  </summary>
+                  <div className="ai-rules-list">
+                    {proofreadRules.map((rule) => (
+                      <div key={rule.id} className="ai-rule-row">
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          aria-label="启用该审核规则"
+                          onChange={(e) => handleToggleRule(rule.id, e.target.checked)}
+                        />
+                        <input
+                          type="text"
+                          className="ai-rule-input"
+                          value={rule.text}
+                          placeholder="输入审核规则…"
+                          onChange={(e) => handleEditRuleText(rule.id, e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="ai-rule-delete"
+                          aria-label="删除该审核规则"
+                          title="删除"
+                          onClick={() => handleDeleteRule(rule.id)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="ai-rule-add-row">
+                    <input
+                      type="text"
+                      className="ai-rule-input"
+                      value={newRuleText}
+                      placeholder="新增审核规则（回车添加）…"
+                      onChange={(e) => setNewRuleText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleAddRule();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="action-button ghost"
+                      disabled={!newRuleText.trim()}
+                      onClick={handleAddRule}
+                    >
+                      + 新增
+                    </button>
+                    <button
+                      type="button"
+                      className="action-button ghost"
+                      onClick={handleResetDefaultRules}
+                    >
+                      恢复默认
+                    </button>
+                  </div>
+                </details>
 
                 <details className="ai-advanced-details">
                   <summary>上限与上下文参数</summary>

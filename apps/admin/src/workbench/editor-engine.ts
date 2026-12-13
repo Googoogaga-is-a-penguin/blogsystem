@@ -125,13 +125,14 @@ export interface SnippetControllerHandle {
  */
 export interface EditorFeatureState {
   suggestWidgetVisible?: boolean;
+  inlineSuggestionVisible?: boolean;
 }
 
 export interface WorkbenchEditorHandle {
   getValue(): string;
   executeEdits(source: string, edits: EditorEditOperation[]): boolean;
   pushUndoStop(): void;
-  trigger(source: string, commandId: string, args?: unknown): void;
+  trigger(source: string, commandId: string, args?: unknown): boolean | void;
 
   getPosition(): EditorPosition | null;
   setPosition(position: EditorPosition): void;
